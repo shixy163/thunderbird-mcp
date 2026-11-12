@@ -1,0 +1,7 @@
+{
+  "name": "local.tbmail.mcp",
+  "description": "tbmail-mcp spike host",
+  "path": "__HOST_PATH__",
+  "type": "stdio",
+  "allowed_extensions": ["tbmail-mcp@local"]
+}

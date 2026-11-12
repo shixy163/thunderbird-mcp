@@ -1,0 +1,1 @@
+{ "main": "entry.cjs", "output": "entry.blob", "disableExperimentalSEAWarning": true }

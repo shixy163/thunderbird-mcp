@@ -1,0 +1,1 @@
+{ "main": "../host/ping-host.js", "output": "ping.blob", "disableExperimentalSEAWarning": true }
