@@ -4,14 +4,20 @@ var TBM = globalThis.TBM || (globalThis.TBM = {});
 
 TBM.contacts = {
   /**
-   * 用 quickSearch 的「字符串形态」查询：TB 只有在 queryInfo 是字符串时才会把
-   * includeLocal/includeRemote/includeReadOnly/includeReadWrite 全填 true；
-   * 传对象而漏掉这四个开关会让每个通讯录都被过滤掉、静默返回空数组。
+   * 用 brief 的对象形态查询，但显式带 includeRemote: false。
+   * 依据 TB 的 schemas/addressBook.json（MV2 QueryInfo）：searchString 可选，
+   * includeLocal/includeRemote/includeReadOnly/includeReadWrite 全部 default:true，
+   * 且**没有** includeSubFolders 字段（传了会触发未知属性）。
+   * 所以对象形态本身不会漏开关（默认即 true）；之所以不用字符串形态，
+   * 是为了把 includeRemote 关掉，避免 LDAP/CardDAV 远端通讯录卡住整个搜索。
    * parentId 省略 = 搜索全部通讯录（TB 的 quickSearch parentId 可选）。
    */
   async search({ query = "", limit = 10 } = {}) {
     const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 10;
-    const nodes = await messenger.contacts.quickSearch(undefined, String(query));
+    const nodes = await messenger.contacts.quickSearch(undefined, {
+      searchString: String(query),
+      includeRemote: false,
+    });
     const out = [];
     for (const c of nodes || []) {
       if (!c || c.type !== "contact") continue;

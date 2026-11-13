@@ -60,8 +60,31 @@ TBM.folders = {
   },
 
   /**
+   * byPath 的纯判定（不读全局 messenger，便于单测）。
+   * TB 的 folder.path 是**账号内**路径（不含账号名），INBOX/Sent/Drafts 在每个账号下都相同，
+   * 所以精确匹配也可能多命中；此时绝不取第一个，交给上层报 BAD_REQUEST 让调用方加账号限定。
+   * 返回 {kind:"one", folder} | {kind:"none"} | {kind:"ambiguous", matches}。
+   */
+  pickUniqueByPath(candidates, needle) {
+    const target = TBM.folders.normalizePath(needle);
+    if (!target) return { kind: "none" };
+    const matches = (candidates || []).filter((f) => TBM.folders.normalizePath(f && f.path) === target);
+    if (matches.length === 1) return { kind: "one", folder: matches[0] };
+    if (matches.length === 0) return { kind: "none" };
+    return { kind: "ambiguous", matches };
+  },
+
+  /** 多命中时的候选摘要：带账号名，模型据此加限定重试。 */
+  describeCandidates(matches, limit = 5) {
+    return matches
+      .slice(0, limit)
+      .map((f) => `${f.path || "?"} (账号: ${f.accountName || f.accountId || "?"})`)
+      .join(", ");
+  },
+
+  /**
    * 用户给的可能是一个 folder.id、完整 path、"/账号名/收件箱" 或纯名称。
-   * 依次尝试：id 精确 → path 精确 → 多段包含匹配；多命中即 BAD_REQUEST，不猜。
+   * 依次尝试：id 精确 → path 精确（必须唯一）→ 多段包含匹配；多命中即 BAD_REQUEST，不猜。
    */
   async resolve({ path } = {}) {
     const wanted = typeof path === "string" ? path.trim() : "";
@@ -73,9 +96,15 @@ TBM.folders = {
     const byId = flat.find((f) => f.id === wanted);
     if (byId) return byId;
 
-    const target = TBM.folders.normalizePath(wanted);
-    const byPath = flat.find((f) => TBM.folders.normalizePath(f.path) === target);
-    if (byPath) return byPath;
+    const byPath = TBM.folders.pickUniqueByPath(flat, wanted);
+    if (byPath.kind === "one") return byPath.folder;
+    if (byPath.kind === "ambiguous") {
+      // path 不含账号名，多账号下 "/INBOX" 必然重名：静默返回第一个账号会改错邮箱。
+      throw TBM.error(
+        "BAD_REQUEST",
+        `路径 "${wanted}" 在多个账号下同名，请加上账号名重试（候选: ${TBM.folders.describeCandidates(byPath.matches)}）`,
+      );
+    }
 
     const needles = wanted
       .split("/")

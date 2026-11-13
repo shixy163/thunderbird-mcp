@@ -223,11 +223,38 @@ test("background.scripts 顺序：rpc.js 最先、background.js 最后，且文�
   }
 });
 
-test("扩展只使用宿主认识的 9 个错误码（未知异常归一化为 INTERNAL）", () => {
+/**
+ * 收集扩展实际抛/回的错误码。
+ * 扩展的真实写法是 TBM.error("BAD_REQUEST", ...)（rpc.js 里的 TBM.error）和
+ * 返回对象里的 code: "..."，两种都要抓；只抓 code: 会 0 匹配、导致「未用错码」断言恒真。
+ * 先屏蔽注释，避免注释里举反例的字符串被当成真用法。
+ */
+function collectErrorCodes(source: string): Set<string> {
+  const masked = maskComments(source);
   const used = new Set<string>();
-  for (const { text } of sources) {
-    for (const m of text.matchAll(/code:\s*["']([A-Z_]+)["']/g)) used.add(m[1]);
+  const patterns = [
+    /\berror\(\s*["']([A-Z_]+)["']/g, // TBM.error("BAD_REQUEST", ...) / error('X')
+    /\bcode:\s*["']([A-Z_]+)["']/g, // { code: "BAD_REQUEST" } 直接回包
+  ];
+  for (const re of patterns) {
+    for (const m of masked.matchAll(re)) used.add(m[1]);
   }
+  return used;
+}
+
+test("错误码收集器认得真实写法（自证，不算业务断言）", () => {
+  assert.deepEqual([...collectErrorCodes('TBM.error("BAD_REQUEST", "x");')], ["BAD_REQUEST"]);
+  assert.deepEqual([...collectErrorCodes('const e = Object.assign(new Error("x"), { code: "FOLDER_NOT_FOUND" });')], [
+    "FOLDER_NOT_FOUND",
+  ]);
+  // 注释里的反例、以及名字里含 error 的其它函数都不能被当成错误码用法
+  assert.deepEqual([...collectErrorCodes('// TBM.error("WAT_BAD", "x")\nnormalizeError("WAT_BAD2");')], []);
+});
+
+test("扩展只使用宿主认识的 9 个错误码（未知异常归一化为 INTERNAL）", () => {
+  const used = new Set<string>(sources.flatMap((s) => [...collectErrorCodes(s.text)]));
+  // 关键：先断言确实抓到了东西，否则下面的 ⊆ 断言会因为空集而恒真（假绿）。
+  assert.ok(used.size > 0, "没从 extension/**/*.js 抓到任何错误码：收集器或扩展写法已变，护栏空转");
   const unknown = [...used].filter((c) => !(ERROR_CODES as readonly string[]).includes(c));
   assert.deepEqual(unknown, [], `扩展用到了宿主不认的错误码: ${unknown.join(", ")}`);
 });
