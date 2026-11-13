@@ -1,5 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RpcClient } from "../protocol/rpc.ts";
+import { registerAttachmentTool } from "./attachment.ts";
+import { registerContactsTool } from "./contacts.ts";
 import { registerReadTools } from "./read.ts";
 
 /**
@@ -9,7 +11,10 @@ import { registerReadTools } from "./read.ts";
  * 每个会话一个 McpServer 实例，进程内可能同时存在多个会话；
  * 模块级状态会让会话之间互相串数据。
  */
-export function registerAllTools(mcp: McpServer, rpc: RpcClient, _deps: { saveRoot?: string } = {}): void {
+export function registerAllTools(mcp: McpServer, rpc: RpcClient, deps: { saveRoot?: string } = {}): void {
   registerReadTools(mcp, rpc);
-  // Task 7/8 在这里追加附件与写操作工具（写工具会用到 deps.saveRoot）。
+  // saveRoot 只在这一层往上传：附件是不可逆写入磁盘，测试/部署需要把根目录钉死
+  registerAttachmentTool(mcp, rpc, deps.saveRoot ? { allowedRoots: [deps.saveRoot] } : {});
+  registerContactsTool(mcp, rpc);
+  // Task 8 在这里追加写操作工具。
 }

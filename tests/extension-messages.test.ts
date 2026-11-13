@@ -383,7 +383,7 @@ test("messages.tags.list: 两条路都不可用 → PERMISSION_DENIED", async ()
 
 // ---------- 占位与派发 ----------
 
-test("读 op 已接线（不再抛 INTERNAL），写 op 仍是占位", async () => {
+test("读 op / 附件 op 已接线（不再抛 INTERNAL），写 op 仍是占位", async () => {
   const { messenger } = fullMessenger(mimeTree());
   (messenger.messages as any).query = async () => ({ id: null, messages: [header("1")] });
   const TBM = loadExtension(messenger);
@@ -392,9 +392,16 @@ test("读 op 已接线（不再抛 INTERNAL），写 op 仍是占位", async () 
   assert.equal(res.ok, true);
   assert.equal(res.data.messages.length, 1);
 
+  // Task 7 把附件取回到了真实实现：参数不全就应该是参数错，而不是「尚未实现」
+  for (const op of ["messages.getAttachmentFile", "attachment.chunk"]) {
+    const r = await TBM.dispatch({ t: "req", id: "r-att", op, args: {} });
+    assert.equal(r.ok, false, `${op} 应拒绝空参数`);
+    assert.equal(r.code, "BAD_REQUEST");
+    assert.doesNotMatch(r.message, /尚未实现/);
+  }
+
   for (const op of [
     "messages.listAttachments",
-    "messages.getAttachmentFile",
     "messages.update",
     "messages.move",
     "messages.delete",

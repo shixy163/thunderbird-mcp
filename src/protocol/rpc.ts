@@ -8,6 +8,8 @@ export const ALLOWED_OPS: ReadonlySet<string> = new Set([
   "messages.getFull",
   "messages.listAttachments",
   "messages.getAttachmentFile",
+  // 附件分块读取：getAttachmentFile 只回元信息，字节按 index 逐块取（见 src/util/chunk.ts）
+  "attachment.chunk",
   "messages.update",
   "messages.move",
   "messages.delete",

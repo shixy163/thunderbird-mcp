@@ -179,28 +179,29 @@ test("扩展注册的 op 都在 ALLOWED_OPS 里（不允许扩展私开宿主不
 });
 
 /**
- * 反向护栏：Task 6 把 messages 的四个读 op 换成了真实实现，其余 op 仍是占位。
+ * 反向护栏：Task 6 把 messages 的四个读 op 换成了真实实现，Task 7 又把 getAttachmentFile
+ * 换成了真实实现，其余 op 仍是占位。
  * 静态读源码断言，避免有人在后续任务里把真实实现又改回 notImplemented 而没人发现
  * （ops-coverage 只查「有没有注册」，不查「注册的是不是空壳」）。
  */
-test("messages 适配器：读 op 不是占位，占位只剩写操作/附件", () => {
+test("messages 适配器：已实现的 op 不是占位，占位只剩写操作", () => {
   const file = path.join(EXT_DIR, "adapters", "messages.js");
   assert.ok(fs.existsSync(file), `找不到 ${file}`);
   const src = maskComments(fs.readFileSync(file, "utf8"));
   const placeholderOps = [...src.matchAll(/notImplemented\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
   assert.ok(placeholderOps.length > 0, "没解析到任何占位 op：解析器或写法已变，护栏空转");
-  const readOps = [
+  const implementedOps = [
     "messages.query",
     "messages.continueList",
     "messages.abortList",
     "messages.getFull",
     "messages.tags.list",
+    "messages.getAttachmentFile",
   ];
-  const regressed = readOps.filter((op) => placeholderOps.includes(op));
-  assert.deepEqual(regressed, [], `读 op 退回占位了: ${regressed.join(", ")}`);
+  const regressed = implementedOps.filter((op) => placeholderOps.includes(op));
+  assert.deepEqual(regressed, [], `已实现的 op 退回占位了: ${regressed.join(", ")}`);
   const allowed = new Set([
     "messages.listAttachments",
-    "messages.getAttachmentFile",
     "messages.update",
     "messages.move",
     "messages.delete",

@@ -1,9 +1,10 @@
 /* global messenger, TBM */
 // 脚本加载顺序的第 4 个（在 rpc.js 之后、background.js 之前）。
 //
-// 本文件分两部分：
+// 本文件分三部分：
 //   读能力（Task 6）：messages.query / continueList / abortList / getFull / tags.list —— 真实实现
-//   写能力（Task 7/8）：附件、update/move/delete/saveMessage —— 仍是占位，只回 INTERNAL
+//   附件（Task 7）：messages.getAttachmentFile + attachment.chunk —— 真实实现（带 LRU 字节缓存）
+//   写能力（Task 8）：update/move/delete/saveMessage、listAttachments —— 仍是占位，只回 INTERNAL
 //
 // 占位不能删：宿主 ALLOWED_OPS 已包含这些 op，删掉注册会让 tests/ops-coverage 变红，
 // 且真机调用会退化成 "未知 op" 的 BAD_REQUEST（比 INTERNAL 更难诊断）。
@@ -20,6 +21,108 @@ function notImplemented(op) {
 function isNotFound(e) {
   return /Message not found/i.test(String(e && e.message));
 }
+
+// ---------------- 附件（Task 7） ----------------
+//
+// 协议分两段：getAttachmentFile 只回 {size, chunkSize, totalChunks}，字节留在本进程缓存里，
+// 之后 attachment.chunk 按 index 逐块取 base64。
+//
+// 为什么不在 getAttachmentFile 里直接回 base64：native messaging 单帧上限 900KB，
+// 而 base64 还要膨胀 4/3 —— 一个 2MB 的附件就会把帧撑爆。256KB 一块 → 约 349KB base64，安全。
+TBM.ATTACHMENT_CHUNK_SIZE = 256 * 1024; // 与宿主 src/util/chunk.ts 的 CHUNK_SIZE 同源
+TBM.MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+TBM.ATTACHMENT_CACHE_MAX_ENTRIES = 3;
+TBM.ATTACHMENT_CACHE_MAX_BYTES = 120 * 1024 * 1024;
+
+/**
+ * 附件字节缓存：key = `${messageId}|${partName}`。
+ *
+ * 必须有上限且要 LRU：本扩展是 persistent 单例，Map 里的 Uint8Array 跨会话累积，
+ * 3 个 50MB 附件就把 TB 吃掉了。条目数（3）与总字节（120MB）双闸，先到先淘汰。
+ * 上限读 TBM.* 属性而非闭包常量，便于单测把阈值调小来验证淘汰逻辑。
+ */
+TBM.attachmentCache = new Map();
+var attachmentCacheBytes = 0;
+
+TBM.attachmentCacheStats = function attachmentCacheStats() {
+  return { entries: TBM.attachmentCache.size, bytes: attachmentCacheBytes };
+};
+
+function attachmentKey(messageId, partName) {
+  return messageId + "|" + partName;
+}
+
+function cacheDrop(key) {
+  const hit = TBM.attachmentCache.get(key);
+  if (!hit) return;
+  attachmentCacheBytes -= hit.bytes.length;
+  TBM.attachmentCache.delete(key);
+}
+
+/** 取缓存并刷新 LRU 顺序（Map 的迭代顺序就是淘汰顺序）。 */
+function cacheTouch(key) {
+  const hit = TBM.attachmentCache.get(key);
+  if (!hit) return null;
+  TBM.attachmentCache.delete(key);
+  TBM.attachmentCache.set(key, hit);
+  return hit;
+}
+
+function cachePut(key, entry) {
+  cacheDrop(key);
+  while (TBM.attachmentCache.size > 0) {
+    const full = TBM.attachmentCache.size >= TBM.ATTACHMENT_CACHE_MAX_ENTRIES;
+    const overBytes = attachmentCacheBytes + entry.bytes.length > TBM.ATTACHMENT_CACHE_MAX_BYTES;
+    if (!full && !overBytes) break;
+    cacheDrop(TBM.attachmentCache.keys().next().value);
+  }
+  TBM.attachmentCache.set(key, entry);
+  attachmentCacheBytes += entry.bytes.length;
+}
+
+/**
+ * getAttachmentFile 的失败翻译。
+ * TB 的原始来源（parent/ext-messages.js）：
+ *   `Message not found: <id>.` / `Part <partName> not found in message <id>.` /
+ *   `Error decrypting message <id>` / `Error reading message <id>`（兜底，交给 normalizeError 归 INTERNAL）
+ * 分片不存在用 BAD_REQUEST 而不是 MESSAGE_NOT_FOUND：邮件确实在，错的是 partName，
+ * 回 MESSAGE_NOT_FOUND 会把模型引向「重搜邮件」这条死路。
+ */
+function toAttachmentError(e, messageId, partName) {
+  const msg = String((e && e.message) || e);
+  if (/Message not found/i.test(msg)) return TBM.error("MESSAGE_NOT_FOUND", `邮件不存在: ${messageId}`);
+  if (/Part .*not found/i.test(msg)) {
+    return TBM.error("BAD_REQUEST", `附件分片不存在: ${partName}（请先用 get_message 取 attachments[].part_name）`);
+  }
+  if (/Error decrypting message/i.test(msg)) {
+    return TBM.error("INTERNAL", `加密邮件解密失败，取不到附件: ${messageId}`);
+  }
+  return e;
+}
+
+// base64 手写实现：不依赖 btoa（TB 有，但沙箱/MV3 worker 不一定有），也便于逐字节对拍。
+TBM.BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+TBM.bytesToBase64 = function bytesToBase64(bytes) {
+  const alphabet = TBM.BASE64_ALPHABET;
+  const size = bytes.length;
+  const full = size - (size % 3);
+  let out = "";
+  for (let i = 0; i < full; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out +=
+      alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + alphabet[n & 63];
+  }
+  const rest = size - full;
+  if (rest === 1) {
+    const n = bytes[full] << 16;
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + "==";
+  } else if (rest === 2) {
+    const n = (bytes[full] << 16) | (bytes[full + 1] << 8);
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + "=";
+  }
+  return out;
+};
 
 TBM.messages = {
   /**
@@ -212,6 +315,81 @@ TBM.messages = {
       ordinal: t && t.ordinal,
     };
   },
+
+  // ---------------- 附件分块读取 ----------------
+
+  /**
+   * messages.getAttachmentFile → {size, chunkSize, totalChunks}
+   *
+   * 字节在这里一次性读出并缓存（TB 的 API 只能给整个 File，没有流式接口），
+   * 后续 attachment.chunk 从缓存切片。上限于此强制：超 50MB 直接拒且不入缓存，
+   * 别再让缓存背上一个 200MB 的附件。
+   */
+  async getAttachmentFile({ messageId, partName } = {}) {
+    if (typeof messageId !== "string" || messageId.trim() === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 messageId");
+    }
+    if (typeof partName !== "string" || partName.trim() === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 partName");
+    }
+
+    let file;
+    try {
+      file = await messenger.messages.getAttachmentFile(messageId, partName);
+    } catch (e) {
+      throw toAttachmentError(e, messageId, partName);
+    }
+    if (!file || typeof file.arrayBuffer !== "function") {
+      throw TBM.error("INTERNAL", `附件内容不可读: ${partName}`);
+    }
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length > TBM.MAX_ATTACHMENT_BYTES) {
+      throw TBM.error(
+        "ATTACHMENT_TOO_LARGE",
+        `附件 ${bytes.length} 字节超过上限 ${TBM.MAX_ATTACHMENT_BYTES} 字节（50MB）`,
+      );
+    }
+
+    const chunkSize = TBM.ATTACHMENT_CHUNK_SIZE;
+    cachePut(attachmentKey(messageId, partName), { bytes, chunkSize, size: bytes.length });
+    return {
+      size: bytes.length,
+      chunkSize,
+      totalChunks: bytes.length === 0 ? 0 : Math.ceil(bytes.length / chunkSize),
+    };
+  },
+
+  /**
+   * attachment.chunk → {index, base64}
+   * index 越界/缓存缺失都是 BAD_REQUEST：宿主拿到半截 base64 会拼出坏文件，
+   * 而 sha256 是宿主自己算的，坏文件不会被校验挡住——必须在源头报错。
+   */
+  async attachmentChunk({ messageId, partName, index } = {}) {
+    if (typeof messageId !== "string" || messageId === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 messageId");
+    }
+    if (typeof partName !== "string" || partName === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 partName");
+    }
+    if (!Number.isInteger(index) || index < 0) {
+      throw TBM.error("BAD_REQUEST", `index 非法: ${String(index)}`);
+    }
+
+    const hit = cacheTouch(attachmentKey(messageId, partName));
+    if (!hit) {
+      throw TBM.error(
+        "BAD_REQUEST",
+        `附件缓存缺失（messageId=${messageId}, partName=${partName}），请重新调用 get_attachment`,
+      );
+    }
+    const start = index * hit.chunkSize;
+    if (start >= hit.size) {
+      throw TBM.error("BAD_REQUEST", `index 越界: ${index}（共 ${hit.size} 字节 / 每块 ${hit.chunkSize}）`);
+    }
+    const end = Math.min(start + hit.chunkSize, hit.size);
+    return { index, base64: TBM.bytesToBase64(hit.bytes.subarray(start, end)) };
+  },
 };
 
 Object.assign(TBM.handlers, {
@@ -222,9 +400,8 @@ Object.assign(TBM.handlers, {
   "messages.listAttachments": () => {
     throw notImplemented("messages.listAttachments");
   },
-  "messages.getAttachmentFile": () => {
-    throw notImplemented("messages.getAttachmentFile");
-  },
+  "messages.getAttachmentFile": (args) => TBM.messages.getAttachmentFile(args),
+  "attachment.chunk": (args) => TBM.messages.attachmentChunk(args),
   "messages.update": () => {
     throw notImplemented("messages.update");
   },
