@@ -7,7 +7,7 @@
 | 项 | 要求 | 说明 |
 |---|---|---|
 | 系统 | Windows | native messaging 走 `HKCU` 注册表 + `%APPDATA%` 布局，安装器只支持 Windows |
-| Node | ≥ 22（实测 v24.11.1） | 宿主用 Node 直接跑 `dist/bridge.cjs`，`src/**` 依赖原生 type-stripping |
+| Node | ≥ 24（推荐）；≥ 22.6 需加 `--experimental-strip-types` | 宿主用 Node 直接跑 `dist/bridge.cjs`；`scripts/**` 与 `src/**` 直接 `import` `.ts`，依赖 Node 原生 type-stripping（Node 24 默认开启，22.6–23.5 要靠 flag） |
 | Thunderbird | 159.x（实测） | 需要 `manifest_version: 2` 的 persistent background + `nativeMessaging` |
 | 权限 | 普通用户即可 | 只写 `HKCU`（不是 `HKLM`），不需要管理员 |
 
@@ -21,6 +21,13 @@
 npm install
 npm run pack
 ```
+
+> **Node 版本**：`scripts/**` 直接 `import` `.ts`（复用 `src/` 与 `scripts/lib/` 的类型化实现），
+> 因此需要 Node 原生 type-stripping：**Node ≥ 24 默认可用**；Node 22.6–23.5 要加 `--experimental-strip-types`。
+> `package.json` 里的 npm script 都已带上该参数（在 Node 24 上是无害 no-op），
+> 直接手敲 `node scripts/xxx.mjs` 时才需要自己加。
+> 四个入口脚本（`install` / `uninstall` / `check` / `pack`）顶部都有能力自检：
+> 版本不够时会打印明确指引并以退出码 1 结束，不会抛出一堆 `ERR_UNKNOWN_FILE_EXTENSION` 栈。
 
 产物（`dist/` 已被 gitignore）：
 
@@ -183,6 +190,9 @@ npm run uninstall-bridge -- --purge      # 连 token 与日志一起删
 ```
 
 - 默认**保留** token 与日志（凭据/运行记录，误删后客户端要重配）。
+- 注册表项**只在它的默认值等于本安装清单**时才删。值被手工改指到别处（例如你自己的 native host）时，
+  默认跳过并打 `WARN`，因为删了会连带弄丢别人的配置；确认要删就加 `--force`：
+  `node scripts/uninstall.mjs --force`。
 - **不删** Thunderbird 里的扩展：请到「附加组件和主题」自行移除。侧载的扩展目录
   `<profile>\extensions\tbmail-mcp@local\` 要一起删掉，否则 TB 会继续尝试拉起已卸载的宿主。
 - **不回滚** `extensions.autoDisableScopes`：那是你 profile 的偏好，脚本没资格替你改回去。
@@ -197,6 +207,9 @@ npm run uninstall-bridge -- --purge      # 连 token 与日志一起删
 
 ## 8. 已知限制
 
+- Node 22.6–23.5 上直接手敲 `node scripts/install.mjs` 会先被能力自检拦下（退出码 1，带指引）——
+  那不是 bug：`scripts/**` 直接 `import` `.ts`，没 `--experimental-strip-types` 就加载不了。
+  用 `npm run install-bridge`（已内置该参数）或自己加参数。Node ≥ 24 无此问题。
 - `.cmd` 启动器依赖绝对路径：仓库搬迁、Node 换位置、重装包管理器之后必须重跑安装。
 - 多 profile 时安装器自动挑选（优先级：唯一 profile > 已装本扩展 > `profiles.ini` 的 `Default=1` > 目录名含 `.default`），
   并会打印选中的路径；`check.mjs` 支持 `--profile <目录>` 钉死。

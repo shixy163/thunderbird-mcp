@@ -48,6 +48,9 @@
 
 ## 安装（三步）
 
+前置：**Node ≥ 24**（推荐；Node 22.6–23.5 需 `--experimental-strip-types`，`package.json` 里的 npm script 已带上该参数），
+Windows + Thunderbird 159。
+
 ```bash
 npm install                        # 依赖
 npm run pack                       # 1) 产出 dist/bridge.cjs + dist/tbmail-mcp.xpi
@@ -99,7 +102,7 @@ token 文件内容已含 `Bearer ` 前缀，所以整个文件就是 `Authorizat
 | `npm run xpi` | 只重打扩展包（改 `extension/` 后） |
 | `npm run install-bridge` | 安装/重装宿主（写注册表；可加 `--sideload`、`--dry-run`） |
 | `npm run check` | 全链路体检，逐项 OK/FAIL |
-| `npm run uninstall-bridge -- --dry-run` | 列出卸载会删什么（`--purge` 连 token/日志一起删） |
+| `npm run uninstall-bridge -- --dry-run` | 列出卸载会删什么（`--purge` 连 token/日志一起删；注册表值不属于本安装时默认不删，`--force` 才删） |
 | `npm test` | 单元/契约测试 |
 | `npm run typecheck` | `tsc --noEmit` |
 

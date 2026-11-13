@@ -11,8 +11,13 @@
  *   --profile 用于多 profile 机器/自动化验证时钉死要检查的 profile（默认自动挑选）
  */
 import fs from "node:fs";
-import { readToken } from "../src/bridge/token.ts";
-import {
+import { requireTypeScriptSupport } from "./lib/node-guard.mjs";
+
+// 自检先于任何 `.ts` 导入；`.ts` 一律动态导入（原因见 scripts/lib/node-guard.mjs）。
+requireTypeScriptSupport();
+
+const { readToken } = await import("../src/bridge/token.ts");
+const {
   DEFAULT_PORT,
   EXTENSION_ID,
   LOG_FILE,
@@ -23,8 +28,8 @@ import {
   parseLauncherPaths,
   readExtensionState,
   readTextIfExists,
-} from "./lib/tbmail.ts";
-import { detectThunderbird, regQueryDefault } from "./lib/win.ts";
+} = await import("./lib/tbmail.ts");
+const { detectThunderbird, regQueryDefault } = await import("./lib/win.ts");
 
 const results = [];
 const hints = [];
@@ -44,7 +49,12 @@ let tokenOk = false;
 try {
   const token = readToken(TOKEN_FILE);
   tokenOk = true;
-  mark("token 文件存在且格式合法", true, `${TOKEN_FILE}（${token.length} 字符）`);
+  // token.length 是裸 token（43）；文件里还有一个 `Bearer ` 前缀，别把两个数混成一个「文件长度」
+  mark(
+    "token 文件存在且格式合法",
+    true,
+    `${TOKEN_FILE}（token ${token.length} 字符，文件含 "Bearer " 前缀共 ${token.length + "Bearer ".length} 字符）`,
+  );
 } catch (e) {
   mark("token 文件存在且格式合法", false, `${TOKEN_FILE} —— ${String(e.message ?? e)}`);
   hints.push(`token 缺失或不合法：重跑 node scripts/install.mjs 会生成新的（内容含 Bearer 前缀）。`);

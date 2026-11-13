@@ -7,14 +7,14 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "node --test \"tests/**/*.test.ts\"",
+    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node --experimental-strip-types src/bridge/main.ts",
-    "install-bridge": "node scripts/install.mjs",
-    "uninstall-bridge": "node scripts/uninstall.mjs",
-    "check": "node scripts/check.mjs",
-    "pack": "node scripts/pack.mjs",
-    "xpi": "node scripts/pack.mjs --xpi-only"
+    "install-bridge": "node --experimental-strip-types scripts/install.mjs",
+    "uninstall-bridge": "node --experimental-strip-types scripts/uninstall.mjs",
+    "check": "node --experimental-strip-types scripts/check.mjs",
+    "pack": "node --experimental-strip-types scripts/pack.mjs",
+    "xpi": "node --experimental-strip-types scripts/pack.mjs --xpi-only"
   },
   "keywords": [],
   "author": "",

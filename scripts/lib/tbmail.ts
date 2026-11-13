@@ -215,14 +215,56 @@ export function applyPref(text: string, name: string, value: number): PrefEdit {
   const line = `user_pref("${name}", ${value});`;
   if (previous === String(value)) return { text, changed: false, previous };
 
+  // 按**原文**的行尾写回：Thunderbird 在 Windows 上写的是 CRLF，
+  // 统一成 LF 会把整个 prefs.js 的行尾重写一遍（diff 全红，也偏离 TB 自己的写法）。
+  // 混合行尾极少见：只要出现过 CRLF 就整文件用 CRLF，避免改一次又多出一种行尾。
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
   const existing = new RegExp(`^\\s*user_pref\\(\\s*"${escapeRegExp(name)}"\\s*,`);
   const index = lines.findIndex((l) => existing.test(l));
-  // 先去掉所有尾部空行，再改写/追加，最后统一补一个 \n —— 否则 split 出的尾部空串会多出一个空行
+  // 先去掉所有尾部空行，再改写/追加，最后统一补一个行尾 —— 否则 split 出的尾部空串会多出一个空行
   while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
   if (index >= 0) lines[index] = line;
   else lines.push(line);
-  return { text: `${lines.join("\n")}\n`, changed: true, previous };
+  return { text: `${lines.join(eol)}${eol}`, changed: true, previous };
+}
+
+// ---------------------------------------------------------------- 注册表删除判定
+
+export type RegistryRemoval = {
+  /** missing = 键本来不在；delete = 可安全删；keep = 值不属于本安装，默认不删。 */
+  action: "missing" | "delete" | "keep";
+  reason: string;
+};
+
+/**
+ * 卸载时该不该删注册表项。
+ *
+ * 只看「键存在」就删是错的：用户可能把同名的 native host 改指到自己的启动器，
+ * 那样卸载会把别人的配置连根拔掉。默认只删**值等于本安装清单**的项，
+ * 其余情况打 WARN，用户显式给 `--force` 才删。
+ */
+export function decideRegistryRemoval(
+  currentValue: string | null,
+  expectedManifest: string,
+  force: boolean,
+): RegistryRemoval {
+  if (currentValue === null) return { action: "missing", reason: "注册表项不存在" };
+  if (samePath(currentValue, expectedManifest)) {
+    return { action: "delete", reason: "默认值指向本安装的清单" };
+  }
+  if (force) {
+    return { action: "delete", reason: `--force：强制删除（原值 ${currentValue}）` };
+  }
+  return {
+    action: "keep",
+    reason: `注册表默认值不指向本安装的清单（当前 ${currentValue}，预期 ${expectedManifest}），默认不删`,
+  };
+}
+
+/** Windows 路径大小写不敏感，比较前先归一化。 */
+function samePath(a: string, b: string): boolean {
+  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 }
 
 // ---------------------------------------------------------------- 注册表

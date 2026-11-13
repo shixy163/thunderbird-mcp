@@ -14,13 +14,18 @@
  *   node scripts/pack.mjs --xpi-only     # 只重打 xpi（改扩展侧代码时用）
  *   node scripts/pack.mjs --skip-xpi     # 只打宿主
  */
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
-import { buildZip, collectFiles } from "./lib/zip.ts";
+import { requireTypeScriptSupport } from "./lib/node-guard.mjs";
+
+// 自检先于任何 `.ts` 导入（esbuild 是普通 JS 包，不在此限，但排在后面能更快失败）
+requireTypeScriptSupport();
+
+const { build } = await import("esbuild");
+const { buildZip, collectFiles } = await import("./lib/zip.ts");
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dist = path.join(root, "dist");

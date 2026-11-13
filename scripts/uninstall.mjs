@@ -2,18 +2,25 @@
 /**
  * 卸载 native messaging 宿主。
  *
- * 会删：注册表项、native 清单、宿主启动器。
+ * 会删：注册表项（仅当其默认值指向本安装的清单）、native 清单、宿主启动器。
  * 默认**保留** token 与日志（它们是运行记录/凭据，误删后 MCP 客户端要重配）；
  * `--purge` 才删 `~/.tbmail-mcp` 下的 token / 日志。
+ *
+ * 注册表项被手工改指别处时**默认不删**（那不是我们的安装），只 WARN 并提示用 `--force`。
  *
  * 不删：Thunderbird 里的扩展（它有自己的卸载入口），也不动 TB 的 prefs.js
  * （`extensions.autoDisableScopes` 是你 profile 的偏好，脚本没有资格替你回滚）。
  *
- * 用法：node scripts/uninstall.mjs [--dry-run] [--purge]
+ * 用法：node scripts/uninstall.mjs [--dry-run] [--purge] [--force]
  */
 import fs from "node:fs";
 import path from "node:path";
-import {
+import { requireTypeScriptSupport } from "./lib/node-guard.mjs";
+
+// 自检先于任何 `.ts` 导入；`.ts` 一律动态导入（原因见 scripts/lib/node-guard.mjs）。
+requireTypeScriptSupport();
+
+const {
   EXTENSION_ID,
   INSTALL_DIR,
   LAUNCHER_FILE,
@@ -22,13 +29,16 @@ import {
   REGISTRY_KEY,
   STATE_DIR,
   TOKEN_FILE,
+  decideRegistryRemoval,
   pickProfile,
-} from "./lib/tbmail.ts";
-import { regDeleteKey, regQueryDefault } from "./lib/win.ts";
+} = await import("./lib/tbmail.ts");
+const { regDeleteKey, regQueryDefault } = await import("./lib/win.ts");
 
 const flags = new Set(process.argv.slice(2));
 const dryRun = flags.has("--dry-run");
 const purge = flags.has("--purge");
+/** 注册表值不指向本安装清单时，**只有** --force 才删（否则会连带删掉别人的 native host）。 */
+const force = flags.has("--force");
 
 const actions = [];
 const notes = [];
@@ -40,10 +50,14 @@ if (process.platform !== "win32") {
 
 // ---------------------------------------------------------------- 注册表
 const registryValue = regQueryDefault(REGISTRY_KEY);
-if (registryValue === null) {
+const registryPlan = decideRegistryRemoval(registryValue, MANIFEST_FILE, force);
+if (registryPlan.action === "missing") {
   plan("skip", `注册表项不存在：${REGISTRY_KEY}`);
-} else {
+} else if (registryPlan.action === "delete") {
   plan("delete", `注册表项 ${REGISTRY_KEY}（当前 = ${registryValue}）`);
+} else {
+  plan("keep", `注册表项 ${REGISTRY_KEY}（当前 = ${registryValue}）`);
+  notes.push(`${registryPlan.reason}。要连它一起删：node scripts/uninstall.mjs --force`);
 }
 
 // ---------------------------------------------------------------- 清单 + 启动器
@@ -88,13 +102,15 @@ if (dryRun) {
 }
 
 const failures = [];
-if (registryValue !== null) {
+if (registryPlan.action === "delete") {
   try {
     const deleted = regDeleteKey(REGISTRY_KEY);
     actions.push(`${deleted ? "DELETED" : "SKIP   "} 注册表项 ${REGISTRY_KEY}`);
   } catch (e) {
     failures.push(`删注册表失败: ${String(e.message ?? e)}`);
   }
+} else if (registryPlan.action === "keep") {
+  actions.push(`KEPT    注册表项 ${REGISTRY_KEY}（值不属于本安装，未删）`);
 }
 for (const file of [MANIFEST_FILE, LAUNCHER_FILE]) {
   if (!fs.existsSync(file)) continue;

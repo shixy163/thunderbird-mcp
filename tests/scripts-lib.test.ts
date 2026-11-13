@@ -6,6 +6,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import {
   applyPref,
+  decideRegistryRemoval,
   parseInstallsIni,
   parseLauncherPaths,
   parseProfilesIni,
@@ -105,14 +106,68 @@ test("applyPref 值相同则完全不动文件（可反复执行）", () => {
   assert.equal(edit.text, before); // 连 CRLF 都保持原样：no-op 不该重写文件
 });
 
-test("applyPref 处理 CRLF 文件与缺失行尾换行", () => {
+test("applyPref 保留原文件的 CRLF 行尾（不重写整个 prefs.js）", () => {
   const crlf = 'user_pref("a", 1);\r\nuser_pref("extensions.autoDisableScopes", 15);\r\n';
   const edit = applyPref(crlf, "extensions.autoDisableScopes", 0);
-  assert.equal(edit.text, 'user_pref("a", 1);\nuser_pref("extensions.autoDisableScopes", 0);\n');
+  assert.equal(edit.text, 'user_pref("a", 1);\r\nuser_pref("extensions.autoDisableScopes", 0);\r\n');
+  // 不得出现「CRLF 文件被写成 LF」：每一行结束都必须是 \r\n
+  assert.equal(/[^\r]\n/.test(edit.text), false);
+});
 
+test("applyPref 保留原文件的 LF 行尾", () => {
+  const lf = 'user_pref("a", 1);\nuser_pref("extensions.autoDisableScopes", 15);\n';
+  const edit = applyPref(lf, "extensions.autoDisableScopes", 0);
+  assert.equal(edit.text, 'user_pref("a", 1);\nuser_pref("extensions.autoDisableScopes", 0);\n');
+  assert.equal(edit.text.includes("\r"), false);
+});
+
+test("applyPref 处理缺失行尾换行（单行无换行按 LF 补）", () => {
   const noEol = 'user_pref("a", 1);';
   const appended = applyPref(noEol, "extensions.autoDisableScopes", 0);
   assert.equal(appended.text, 'user_pref("a", 1);\nuser_pref("extensions.autoDisableScopes", 0);\n');
+});
+
+test("applyPref 混合行尾时统一成 CRLF（文档化的分支行为）", () => {
+  const mixed = 'user_pref("a", 1);\nuser_pref("extensions.autoDisableScopes", 15);\r\n';
+  const edit = applyPref(mixed, "extensions.autoDisableScopes", 0);
+  assert.equal(
+    edit.text,
+    'user_pref("a", 1);\r\nuser_pref("extensions.autoDisableScopes", 0);\r\n',
+  );
+});
+
+test("decideRegistryRemoval 值指向本安装清单 ⇒ 删", () => {
+  const manifest = "C:\\Users\\me\\AppData\\Roaming\\tbmail-mcp\\local.tbmail.mcp.json";
+  assert.deepEqual(decideRegistryRemoval(manifest, manifest, false), {
+    action: "delete",
+    reason: "默认值指向本安装的清单",
+  });
+  // Windows 路径大小写不敏感：大小写不同仍是同一个文件
+  assert.equal(decideRegistryRemoval(manifest.toUpperCase(), manifest, false).action, "delete");
+});
+
+test("decideRegistryRemoval 值被改指别处 ⇒ 默认不删（保别人的配置）", () => {
+  const manifest = "C:\\Users\\me\\AppData\\Roaming\\tbmail-mcp\\local.tbmail.mcp.json";
+  const manual = "C:\\Users\\me\\my-own-host\\run.cmd";
+  const result = decideRegistryRemoval(manual, manifest, false);
+  assert.equal(result.action, "keep");
+  assert.match(result.reason, /不指向本安装的清单/);
+  assert.match(result.reason, /my-own-host/);
+  // 必须在 reason 里说清当前值，否则用户不知道自己的配置被跳过了
+  assert.match(result.reason, /预期 /);
+});
+
+test("decideRegistryRemoval 值不匹配 + --force ⇒ 删", () => {
+  const manifest = "C:\\Users\\me\\AppData\\Roaming\\tbmail-mcp\\local.tbmail.mcp.json";
+  const result = decideRegistryRemoval("C:\\other\\host.cmd", manifest, true);
+  assert.equal(result.action, "delete");
+  assert.match(result.reason, /--force/);
+});
+
+test("decideRegistryRemoval 键不存在 ⇒ missing（不是错误）", () => {
+  assert.equal(decideRegistryRemoval(null, "C:\\x.json", false).action, "missing");
+  // 不存在时 --force 也没有意义，语义仍应是 missing
+  assert.equal(decideRegistryRemoval(null, "C:\\x.json", true).action, "missing");
 });
 
 // ---------------------------------------------------------------- 注册表/启动器

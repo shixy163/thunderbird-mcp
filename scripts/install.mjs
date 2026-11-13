@@ -18,8 +18,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureToken } from "../src/bridge/token.ts";
-import {
+import { requireTypeScriptSupport } from "./lib/node-guard.mjs";
+
+// 自检必须跑在任何 `.ts` 导入之前（静态 import 会先于模块体求值，在旧 Node 上直接抛错），
+// 所以下面一律用 await import —— 见 scripts/lib/node-guard.mjs 顶部说明。
+requireTypeScriptSupport();
+
+const { ensureToken } = await import("../src/bridge/token.ts");
+const {
   DEFAULT_PORT,
   EXTENSION_ID,
   INSTALL_DIR,
@@ -32,8 +38,8 @@ import {
   pickProfile,
   readPrefValue,
   readTextIfExists,
-} from "./lib/tbmail.ts";
-import { detectThunderbird, regQueryDefault, regSetDefault } from "./lib/win.ts";
+} = await import("./lib/tbmail.ts");
+const { detectThunderbird, regQueryDefault, regSetDefault } = await import("./lib/win.ts");
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const flags = new Set(process.argv.slice(2));
@@ -44,6 +50,8 @@ const skipPrefs = flags.has("--skip-prefs");
 const BUNDLE = path.join(root, "dist", "bridge.cjs");
 const PREFS_FILE_NAME = "prefs.js";
 const AUTO_DISABLE_PREF = "extensions.autoDisableScopes";
+/** token 文件内容 = `Bearer ` + 裸 token；打印长度时要把两者分开说，免得用户以为是文件长度。 */
+const BEARER_PREFIX = "Bearer ";
 
 const failures = [];
 const warnings = [];
@@ -75,7 +83,11 @@ function main() {
     info("TOKEN", tokenExisted ? `已存在，将复用: ${TOKEN_FILE}` : `将生成: ${TOKEN_FILE}`);
   } else {
     const token = ensureToken();
-    info("TOKEN", `${tokenExisted ? "已存在，复用" : "已生成"}（内容不打印）: ${TOKEN_FILE}（${token.length} 字符）`);
+    // 打印的是裸 token 长度；文件里还有 `Bearer ` 前缀（+7），两者别混
+    info(
+      "TOKEN",
+      `${tokenExisted ? "已存在，复用" : "已生成"}（内容不打印）: ${TOKEN_FILE}（token ${token.length} 字符，文件含 "Bearer " 前缀共 ${token.length + BEARER_PREFIX.length} 字符）`,
+    );
   }
 
   // ---- 2/3. 启动器 + 清单
