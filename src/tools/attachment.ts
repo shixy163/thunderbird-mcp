@@ -30,21 +30,40 @@ const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 const ILLEGAL_CHARS = /[\\/:*?"<>|\u0000-\u001f\u007f]/g;
 
 /**
+ * 双向文本控制字符（bidi）：U+200E/U+200F（LRM/RLM）、U+202A–U+202E（LRE/RLE/PDF/LRO/RLO）、
+ * U+2066–U+2069（LRI/RLI/FSI/PDI）。
+ *
+ * 为什么要单独处理：`resume\u202Ecod.exe` 在资源管理器里会显示成反向的 `resumeexe.doc`——
+ * 用户以为双击的是文档，实际是 exe。这类码点没有可读语义，直接剥掉（而不是换成 `_`），
+ * 否则伪造位置还在，只是多了一个下划线。
+ */
+const BIDI_CONTROLS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/** Windows 忽略文件名末尾的点与空格：不清掉会和用户预期的名字错位（同名冲突）。 */
+function stripTrailingDotsAndSpaces(name: string): string {
+  return name.replace(/[. ]+$/, "");
+}
+
+/**
  * 把任意字符串变成可安全拼进落盘目录的文件名。
  * 空/`.`/`..` 一律回退成 `attachment.bin`（`..` 不处理会让 `path.join` 跳出目录）。
  */
 export function safeFileName(raw: unknown, fallback = "attachment.bin"): string {
   if (typeof raw !== "string") return fallback;
-  // 先清洗非法字符（含 / \ : ），再做长度与保留名处理
-  let name = raw.replace(ILLEGAL_CHARS, "_").trim();
+  // 顺序有讲究：先剥 bidi 控制符（无意义的伪装），再把非法字符换成 `_`，
+  // 最后才 trim 首尾——否则 bidi 字符会把 trim 挡在中间。
+  let name = raw.replace(BIDI_CONTROLS, "").replace(ILLEGAL_CHARS, "_").trim();
   // Windows 不允许以点或空格结尾
-  name = name.replace(/[. ]+$/, "");
+  name = stripTrailingDotsAndSpaces(name);
   if (name === "" || name === "." || name === "..") return fallback;
   if (WINDOWS_RESERVED.test(name)) name = `_${name}`;
 
   if (name.length > MAX_FILE_NAME_CHARS) {
     const ext = path.extname(name).slice(0, 20);
     name = name.slice(0, MAX_FILE_NAME_CHARS - ext.length) + ext;
+    // 截断点本身可能是空格（无扩展名时）——Windows 会忽略尾随空格，
+    // 导致磁盘上的名字与返回值、与下一次同名判定三者错位，所以截断后必须再 trim 一次。
+    name = stripTrailingDotsAndSpaces(name);
   }
   return name;
 }

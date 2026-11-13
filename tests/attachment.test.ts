@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CHUNK_SIZE, MAX_ATTACHMENT_BYTES, collectAttachment } from "../src/util/chunk.ts";
-import { invokeGetAttachment, registerAttachmentTool, safeFileName } from "../src/tools/attachment.ts";
+import { invokeGetAttachment, registerAttachmentTool, safeFileName, MAX_FILE_NAME_CHARS } from "../src/tools/attachment.ts";
 import { registerAllTools } from "../src/tools/index.ts";
 import { BridgeError } from "../src/protocol/errors.ts";
 
@@ -184,6 +184,31 @@ test("文件名清洗：路径分隔符/非法字符/回到上级都被处理掉
   // Windows 不能以点或空格结尾
   assert.equal(safeFileName("v1.2 "), "v1.2");
   assert.equal(safeFileName("a."), "a");
+});
+
+test("文件名清洗：bidi 控制字符被剥掉（防反向伪装名）", () => {
+  // `resume\u202Ecod.exe` 在资源管理器里会显示成伪造的 `resumeexe.doc` 之类，
+  // 用户双击的是一个看起来无害、实际是 exe 的文件。这批码点要直接剥离，
+  // 而不是走「非法字符→_」（保留下划线反而留下伪装位置）。
+  assert.equal(safeFileName("resume\u202Ecod.exe"), "resumecod.exe");
+  // U+202A–U+202E（LRE/RLE/PDF/LRO/RLO）与 U+2066–U+2069（LRI/RLI/FSI/PDI）
+  assert.equal(safeFileName("\u202A\u2066a\u2069\u202C.bin"), "a.bin");
+  // U+200E/U+200F（LRM/RLM）
+  assert.equal(safeFileName("a\u200Fb\u200Ec.txt"), "abc.txt");
+  // 剥完只剩空串 → 回退默认名，不能落一个空文件名
+  assert.equal(safeFileName("\u202E"), "attachment.bin");
+});
+
+test("文件名清洗：截断后再 trim 尾随空格/点（Windows 会忽略它们，导致同名冲突）", () => {
+  // 无扩展名且第 120 个字符恰好是空格：截断自身造出一个尾随空格，
+  // 落盘后 Windows 存成 119 字符的名字，下次同名判定就会与预期名字错位。
+  const cut = safeFileName(`${'a'.repeat(MAX_FILE_NAME_CHARS - 1)} ${'b'.repeat(40)}`);
+  assert.equal(cut, "a".repeat(MAX_FILE_NAME_CHARS - 1));
+  assert.ok(!/[. ]$/.test(cut), `截断后仍以点/空格结尾: ${JSON.stringify(cut)}`);
+  // 长名（带扩展名）截断后也不能以点结尾，且扩展名还得在
+  const withExt = safeFileName(`${'a'.repeat(200)}.pdf`);
+  assert.ok(!/[. ]$/.test(withExt), `截断后仍以点/空格结尾: ${JSON.stringify(withExt)}`);
+  assert.ok(withExt.endsWith(".pdf"));
 });
 
 test("文件名清洗：Windows 保留设备名加前缀，长名截断但保留扩展名", () => {

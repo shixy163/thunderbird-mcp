@@ -152,11 +152,40 @@ test("getAttachmentFile: 缺参数 / 邮件不存在 / 分片不存在 / 解密�
   );
 });
 
-test("getAttachmentFile: 超过 50MB 报 ATTACHMENT_TOO_LARGE 且不入缓存", async () => {
-  // 只造 51MB 的视图，不真的占 51MB：size 由 length 决定，必须真分配才能骗过 length 检查，
-  // 所以这里用 51MB 一次性分配（测试机内存足够），验证的是「超限不缓存」这条语义。
-  const big = new Uint8Array(51 * 1024 * 1024);
-  const TBM = loadExtension(attachmentMessenger({ "m1|1": big }));
+test("getAttachmentFile: 超过 50MB 用 file.size 预检拒绝，arrayBuffer() 一次都不调", async () => {
+  // 关键：只声明 size，不真的分配 51MB。若实现是「先 arrayBuffer() 再判长度」，
+  // 一个 500MB 附件会在被拒之前就完整物化进 TB 内存（File + arrayBuffer 副本），
+  // 「护内存」就完全失效了。所以这里用计数器锁死「读字节之前就拒绝」。
+  const reads = { count: 0 };
+  const TBM = loadExtension(
+    attachmentMessenger({
+      "m1|1": () => ({
+        name: "big.bin",
+        size: 51 * 1024 * 1024,
+        arrayBuffer: async () => {
+          reads.count += 1;
+          return new ArrayBuffer(0);
+        },
+      }),
+    }),
+  );
+  await assert.rejects(
+    () => TBM.messages.getAttachmentFile({ messageId: "m1", partName: "1" }),
+    (e: any) => e.code === "ATTACHMENT_TOO_LARGE",
+  );
+  assert.equal(reads.count, 0, "必须在 arrayBuffer() 之前用 file.size 拒绝（否则大附件先被完整物化进内存）");
+  assert.equal(TBM.attachmentCache.size, 0, "超限附件不能留在缓存里");
+});
+
+test("getAttachmentFile: file.size 不可用时退回「读后判定」，仍拒超限", async () => {
+  // 兜底路径不能丢：拿不到 size（非标准 File / 老 TB）时只能读完再判，
+  // 这里把阈值压到 10 字节，验证的是「读后判定仍然生效」，不必真分配 51MB。
+  const TBM = loadExtension(
+    attachmentMessenger({
+      "m1|1": () => ({ name: "x.bin", arrayBuffer: async () => new Uint8Array(11).buffer }),
+    }),
+  );
+  TBM.MAX_ATTACHMENT_BYTES = 10;
   await assert.rejects(
     () => TBM.messages.getAttachmentFile({ messageId: "m1", partName: "1" }),
     (e: any) => e.code === "ATTACHMENT_TOO_LARGE",
@@ -187,6 +216,58 @@ test("缓存条目上限：最多 3 个，第 4 个把最久未用的挤出去�
     () => TBM.handlers["attachment.chunk"]({ messageId: "m2", partName: "1", index: 0 }),
     (e: any) => e.code === "BAD_REQUEST",
   );
+});
+
+test("正在被 chunk 的附件不会被新附件挤掉（最近 10 秒内访问过 = 受保护）", async () => {
+  // 并发取附件时，第三个 getAttachmentFile 会把另一条挤掉；若那条正好在分块序列中间，
+  // 下一次 attachment.chunk 就报 BAD_REQUEST「缓存缺失」。这里把「分块序列不能被新附件打断」
+  // 钉成行为不变量：插入新附件后，仍在读的那条还能继续取下一块。
+  const TBM = loadExtension(
+    attachmentMessenger({
+      "m1|1": bytes(50, 1),
+      "m2|1": bytes(50, 2),
+      "m3|1": bytes(50, 3),
+    }),
+  );
+  TBM.ATTACHMENT_CACHE_MAX_BYTES = 120;
+  TBM.ATTACHMENT_CHUNK_SIZE = 20; // 50 字节 = 3 块，才能验证「插入新附件后还能继续取下一块」
+  await TBM.messages.getAttachmentFile({ messageId: "m1", partName: "1" });
+  await TBM.messages.getAttachmentFile({ messageId: "m2", partName: "1" });
+  TBM.attachmentCache.get("m2|1").lastUsedAt = Date.now() - 30_000; // m2 是 30 秒前取的
+  await TBM.handlers["attachment.chunk"]({ messageId: "m1", partName: "1", index: 0 }); // m1 正在读
+
+  await TBM.messages.getAttachmentFile({ messageId: "m3", partName: "1" });
+  assert.equal(TBM.attachmentCache.size, 2, "120 字节上限下只能留两条");
+  assert.ok(TBM.attachmentCache.has("m1|1"), "正在分块的 m1 被挤掉了");
+  // 行为级断言：插入新附件之后，正在读的那条还能继续取块（旧实现这里会 cache miss）
+  const next = await TBM.handlers["attachment.chunk"]({ messageId: "m1", partName: "1", index: 1 });
+  assert.equal(next.index, 1);
+});
+
+test("淘汰优先跳过最近访问过的条目：全都在窗口内才允许丢队首", async () => {
+  // 只有「需要连续淘汰多条」时才看得出策略差异：队首那条是刚插入（最近访问）的，
+  // 后面两条是 30 秒前取的。旧实现无脑丢队首，新实现必须先丢已过期的那两条。
+  // 用改 lastUsedAt 代替 sleep，避免 10 秒真实等待导致用例慢/抖。
+  const TBM = loadExtension(
+    attachmentMessenger({
+      "m1|1": bytes(50, 1),
+      "m2|1": bytes(40, 2),
+      "m3|1": bytes(30, 3),
+      "m4|1": bytes(50, 4),
+    }),
+  );
+  TBM.ATTACHMENT_CACHE_MAX_BYTES = 120;
+  for (const m of ["m1", "m2", "m3"]) await TBM.messages.getAttachmentFile({ messageId: m, partName: "1" });
+  // m1 保持「刚访问」（插入即访问）；m2/m3 视为 30 秒前取的
+  const stale = Date.now() - 30_000;
+  TBM.attachmentCache.get("m2|1").lastUsedAt = stale;
+  TBM.attachmentCache.get("m3|1").lastUsedAt = stale;
+
+  await TBM.messages.getAttachmentFile({ messageId: "m4", partName: "1" });
+  assert.ok(TBM.attachmentCache.has("m1|1"), "最近访问过的 m1 不该被淘汰（应优先丢 m2/m3）");
+  assert.equal(TBM.attachmentCache.has("m2|1"), false);
+  assert.equal(TBM.attachmentCache.has("m3|1"), false);
+  assert.deepEqual([...TBM.attachmentCache.keys()], ["m1|1", "m4|1"]);
 });
 
 test("缓存总字节上限：超了从最旧的开始丢，不会两个大附件同时驻留", async () => {

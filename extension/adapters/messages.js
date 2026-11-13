@@ -33,6 +33,12 @@ TBM.ATTACHMENT_CHUNK_SIZE = 256 * 1024; // 与宿主 src/util/chunk.ts 的 CHUNK
 TBM.MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 TBM.ATTACHMENT_CACHE_MAX_ENTRIES = 3;
 TBM.ATTACHMENT_CACHE_MAX_BYTES = 120 * 1024 * 1024;
+/**
+ * 「刚被访问过」的保护窗口：淘汰时优先跳过最近这段时间内被 chunk 读过的条目。
+ * 理由：两个大附件并发取时，第三个 getAttachmentFile 会把正在分块的那条挤掉，
+ * 下一次 attachment.chunk 就只能报 BAD_REQUEST「缓存缺失」。
+ */
+TBM.ATTACHMENT_CACHE_ACTIVE_MS = 10 * 1000;
 
 /**
  * 附件字节缓存：key = `${messageId}|${partName}`。
@@ -59,22 +65,46 @@ function cacheDrop(key) {
   TBM.attachmentCache.delete(key);
 }
 
-/** 取缓存并刷新 LRU 顺序（Map 的迭代顺序就是淘汰顺序）。 */
+/** 取缓存并刷新 LRU 顺序（Map 的迭代顺序就是淘汰顺序），同时续期保护窗口。 */
 function cacheTouch(key) {
   const hit = TBM.attachmentCache.get(key);
   if (!hit) return null;
+  hit.lastUsedAt = Date.now();
   TBM.attachmentCache.delete(key);
   TBM.attachmentCache.set(key, hit);
   return hit;
 }
 
+/**
+ * 淘汰一条：优先丢「最近 ATTACHMENT_CACHE_ACTIVE_MS 内没被访问过」的最旧条目，
+ * 只有全部候选都还在窗口内时才丢队首（Map 顺序里最久未用的）。
+ *
+ * 不做精确引用计数：每次 chunk 自动续期就够了。要的是「正在读的那条别被挤掉」，
+ * 不是账目精确——引用计数要维护 begin/end，中途报错就会漏减，反而更危险。
+ */
+function cacheEvictOne() {
+  const now = Date.now();
+  let oldest = null;
+  for (const key of TBM.attachmentCache.keys()) {
+    if (oldest === null) oldest = key;
+    const hit = TBM.attachmentCache.get(key);
+    const usedAt = hit && typeof hit.lastUsedAt === "number" ? hit.lastUsedAt : 0;
+    if (now - usedAt >= TBM.ATTACHMENT_CACHE_ACTIVE_MS) {
+      cacheDrop(key);
+      return;
+    }
+  }
+  if (oldest !== null) cacheDrop(oldest);
+}
+
 function cachePut(key, entry) {
   cacheDrop(key);
+  entry.lastUsedAt = Date.now();
   while (TBM.attachmentCache.size > 0) {
     const full = TBM.attachmentCache.size >= TBM.ATTACHMENT_CACHE_MAX_ENTRIES;
     const overBytes = attachmentCacheBytes + entry.bytes.length > TBM.ATTACHMENT_CACHE_MAX_BYTES;
     if (!full && !overBytes) break;
-    cacheDrop(TBM.attachmentCache.keys().next().value);
+    cacheEvictOne();
   }
   TBM.attachmentCache.set(key, entry);
   attachmentCacheBytes += entry.bytes.length;
@@ -341,6 +371,18 @@ TBM.messages = {
     }
     if (!file || typeof file.arrayBuffer !== "function") {
       throw TBM.error("INTERNAL", `附件内容不可读: ${partName}`);
+    }
+
+    // 预检必须在 arrayBuffer() **之前**：File 只是句柄，arrayBuffer() 会把整个附件
+    // 物化进 TB 内存（File 自身 + arrayBuffer 副本 ≈ 2 倍）。一个 500MB 附件若靠
+    // 读后判长度，在被拒之前就把 TB 顶死了，「护内存」形同虚设。
+    // file.size 不可用（非标准 File / 老 TB）时退回下面的读后判定，代价是那一份内存。
+    const declaredSize = typeof file.size === "number" ? file.size : null;
+    if (declaredSize !== null && declaredSize > TBM.MAX_ATTACHMENT_BYTES) {
+      throw TBM.error(
+        "ATTACHMENT_TOO_LARGE",
+        `附件 ${declaredSize} 字节超过上限 ${TBM.MAX_ATTACHMENT_BYTES} 字节（50MB）`,
+      );
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
