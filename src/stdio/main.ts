@@ -30,6 +30,14 @@ const NAME = "tbmail-stdio-proxy";
 const VERSION = "0.1.0";
 /** 启动/重连的握手超时：TB 没开时必须几秒内报错，而不是挂满 SDK 默认的 60s。 */
 const CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * stdin 结束后给「在飞请求」的收尾时间。
+ *
+ * 真机冒烟暴露的时序缺陷：客户端常把 initialize / notifications/initialized / tools/list
+ * 一次性写进 stdin 后立刻关管道，若一遇到 end 就关远端，已经派发的 tools/list 会被掐成
+ * `MCP error -32000: Connection closed`。所以先等在飞归零，超时才强制关。
+ */
+const IN_FLIGHT_GRACE_MS = 10_000;
 
 /** `fs.writeSync` 保证 stderr 在 process.exit 前真的落地（管道的 write 是异步的）。 */
 function log(message: string): void {
@@ -42,6 +50,58 @@ function die(reason: string): never {
 }
 
 type RemoteConn = { client: Client };
+
+/**
+ * 在飞请求闸门。
+ *
+ * SDK 的 StdioServerTransport 收到 data 就同步派发所有帧，handler 却是异步跑的；
+ * stdin 的 end 事件随后就到。没有这道闸门，「end → 关远端」必然掐断刚派发的请求。
+ */
+export type InFlightGate = {
+  /** handler 入口 +1。 */
+  enter: () => void;
+  /** handler 出口（finally）-1。 */
+  leave: () => void;
+  count: () => number;
+  /** 等归零；超时返回 false（仍有请求在飞）。 */
+  drained: (ms: number) => Promise<boolean>;
+};
+
+export function createInFlightGate(): InFlightGate {
+  let inFlight = 0;
+  const waiters = new Set<() => void>();
+
+  function settle(): void {
+    if (inFlight !== 0) return;
+    for (const notify of waiters) notify();
+    waiters.clear();
+  }
+
+  return {
+    enter() {
+      inFlight++;
+    },
+    leave() {
+      if (inFlight > 0) inFlight--;
+      settle();
+    },
+    count: () => inFlight,
+    drained(ms: number) {
+      if (inFlight === 0) return Promise.resolve(true);
+      return new Promise<boolean>((resolve) => {
+        const notify = (): void => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        const timer = setTimeout(() => {
+          waiters.delete(notify);
+          resolve(false);
+        }, ms);
+        waiters.add(notify);
+      });
+    },
+  };
+}
 
 export type RemoteLink = {
   /** 起手连接（initialize），失败直接抛——调用方负责翻译成 stderr + exit 1。 */
@@ -142,13 +202,28 @@ export function createRemoteLink(cfg: StdioConfig): RemoteLink {
  * 本地 MCP server：只注册 tools/list 与 tools/call，两个都是纯转发。
  * 低层 `Server` 会自己处理 initialize/ping，并把 handler 抛出的 McpError 原样变成 JSON-RPC error。
  */
-export function createStdioServer(link: RemoteLink): Server {
+export function createStdioServer(link: RemoteLink, gate: InFlightGate = createInFlightGate()): Server {
   const server = new Server(
     { name: NAME, version: VERSION },
     { capabilities: { tools: {} }, instructions: link.instructions() },
   );
-  server.setRequestHandler(ListToolsRequestSchema, (request) => link.listTools(request.params));
-  server.setRequestHandler(CallToolRequestSchema, (request) => link.callTool(request.params));
+  // 两个 handler 都过闸门：退出时要知道「还有几个请求没跑完」。
+  server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+    gate.enter();
+    try {
+      return await link.listTools(request.params);
+    } finally {
+      gate.leave();
+    }
+  });
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    gate.enter();
+    try {
+      return await link.callTool(request.params);
+    } finally {
+      gate.leave();
+    }
+  });
   return server;
 }
 
@@ -161,13 +236,14 @@ export async function main(): Promise<void> {
   }
 
   const link = createRemoteLink(cfg);
+  const gate = createInFlightGate();
   try {
     await link.connect();
   } catch (e) {
     die(connectFailureText(cfg, e));
   }
 
-  const server = createStdioServer(link);
+  const server = createStdioServer(link, gate);
   const stdio = new StdioServerTransport();
 
   let stopping = false;
@@ -178,12 +254,21 @@ export async function main(): Promise<void> {
     // undici 还有正在关闭的句柄时会撞 libuv 断言（async.c:76，子进程返回 0xC0000409）。
     // 改为「关远端连接 + 让事件循环自然排空」，退出码用 exitCode 表达；
     // 只在极端卡住时用 unref 的兜底定时器强退（unref 所以它本身不会拖住循环）。
+    //
+    // 顺序很重要（真机冒烟抓到的缺陷）：stdin 一 end 就关远端会掐断已派发但还没返回的
+    // tools/list / tools/call，客户端拿到的是 Connection closed 而不是结果。
+    // 所以先等在飞归零（最多 10s）→ 关远端（2s 兜底）→ 事件循环排空 / 5s 硬退。
     process.stdin.pause();
-    void Promise.race([link.close(), new Promise<void>((r) => setTimeout(r, 2000).unref())]).then(() => {
+    void (async () => {
+      const drained = await gate.drained(IN_FLIGHT_GRACE_MS);
+      if (!drained) {
+        log(`stdin 已结束，仍有 ${gate.count()} 个请求未完成（已等 ${IN_FLIGHT_GRACE_MS / 1000}s），强制关闭`);
+      }
+      await Promise.race([link.close(), new Promise<void>((r) => setTimeout(r, 2000).unref())]);
       process.exitCode = code;
-    });
-    // 兜底：正常路径靠事件循环自然排空退出（见上），只有卡住时才走到这里。
-    setTimeout(() => process.exit(code), 5000).unref();
+      // 兜底：正常路径靠事件循环自然排空退出（见上），只有卡住时才走到这里。
+      setTimeout(() => process.exit(code), 5000).unref();
+    })();
   };
   stdio.onclose = () => shutdown(0);
   // SDK 的 StdioServerTransport 只监听 data/error，不处理 stdin 结束：这里得自己收尾，

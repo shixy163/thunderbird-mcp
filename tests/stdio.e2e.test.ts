@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createInFlightGate } from "../src/stdio/main.ts";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -40,6 +41,19 @@ const PING_TOOL: Tool = {
   },
 };
 
+/** 慢工具：只用来证明「等在飞」逻辑真的生效，不是恰好够快。 */
+const SLEEP_TOOL: Tool = {
+  name: "sleep_tool",
+  title: "Sleep",
+  description: "睡 delayMs 毫秒后返回",
+  inputSchema: {
+    type: "object",
+    properties: { delayMs: { type: "number" } },
+    required: ["delayMs"],
+    additionalProperties: false,
+  },
+};
+
 type FakeRemote = {
   url: string;
   /** 记录收到的 callTool 参数，用于证明「参数确实到了远端」。 */
@@ -51,7 +65,9 @@ type FakeRemote = {
  * 假远端：只暴露一个 `ping_tool`。
  * requireAuth 省略 = 不校验；给了就按字节比较 Authorization 头，不符返回 401。
  */
-async function startFakeRemote(opts: { requireAuth?: string; port?: number } = {}): Promise<FakeRemote> {
+async function startFakeRemote(
+  opts: { requireAuth?: string; port?: number; withSleepTool?: boolean } = {},
+): Promise<FakeRemote> {
   const sessions = new Map<string, StreamableHTTPServerTransport>();
   const tools: Server[] = [];
   const calls: Array<Record<string, unknown>> = [];
@@ -87,10 +103,17 @@ async function startFakeRemote(opts: { requireAuth?: string; port?: number } = {
         },
       });
       const mcp = new Server({ name: "fake-remote", version: "0.0.0" }, { capabilities: { tools: {} } });
-      mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [PING_TOOL] }));
+      mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: opts.withSleepTool === true ? [PING_TOOL, SLEEP_TOOL] : [PING_TOOL],
+      }));
       mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         const args = (request.params.arguments ?? {}) as Record<string, unknown>;
         calls.push(args);
+        if (request.params.name === "sleep_tool") {
+          const delayMs = typeof args.delayMs === "number" ? args.delayMs : 0;
+          await new Promise<void>((r) => setTimeout(r, delayMs));
+          return { content: [{ type: "text", text: `slept ${delayMs}` }] };
+        }
         if (args.fail === true) {
           return { content: [{ type: "text", text: "boom" }], isError: true };
         }
@@ -333,6 +356,75 @@ test("stdout 全程只有 JSON-RPC 帧，日志一律走 stderr", async () => {
   }
 });
 
+test("客户端一次性写完就 end stdin：在飞请求仍必须拿到成功结果", async () => {
+  const remote = await startFakeRemote({ requireAuth: AUTH });
+  try {
+    // 这正是真机冒烟暴露的时序缺陷：stdin end 一到就关远端，tools/list 被掐断成
+    // {"code":-32000,"message":"MCP error -32000: Connection closed"}。
+    const run = await runProxyToExit({
+      env: { TBMAIL_BRIDGE_URL: remote.url, TBMAIL_TOKEN_FILE: tokenFile() },
+      lines: [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "raw", version: "0" },
+          },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ],
+    });
+
+    const list = run.messages.find((m) => m.id === 2);
+    assert.ok(list !== undefined, `没收到 tools/list 响应；stdout=${run.stdout}`);
+    assert.equal(list.error, undefined, `tools/list 被掐断：${JSON.stringify(list.error)}`);
+    assert.equal(list.result.tools[0].name, "ping_tool");
+    assert.equal(run.code, 0, `退出码异常；stderr=${run.stderr}`);
+  } finally {
+    await remote.close();
+  }
+});
+
+test("慢工具（1.5s）在 stdin 提前 end 后仍跑完并回结果（证明真的在等在飞，而不是恰好够快）", async () => {
+  const remote = await startFakeRemote({ requireAuth: AUTH, withSleepTool: true });
+  try {
+    const startedAt = Date.now();
+    const run = await runProxyToExit({
+      env: { TBMAIL_BRIDGE_URL: remote.url, TBMAIL_TOKEN_FILE: tokenFile() },
+      lines: [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "raw", version: "0" },
+          },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sleep_tool", arguments: { delayMs: 1500 } } },
+      ],
+    });
+    const elapsed = Date.now() - startedAt;
+
+    const call = run.messages.find((m) => m.id === 2);
+    assert.ok(call !== undefined, `没收到 tools/call 响应；stdout=${run.stdout}`);
+    assert.equal(call.error, undefined, `tools/call 被掐断：${JSON.stringify(call.error)}`);
+    assert.deepEqual(call.result.content, [{ type: "text", text: "slept 1500" }]);
+    // 进程必须真的活过那段延迟：提前退出不可能是「恰好够快」
+    assert.ok(elapsed >= 1400, `进程只活了 ${elapsed}ms，没等慢工具跑完`);
+    assert.equal(run.code, 0, `退出码异常；stderr=${run.stderr}`);
+    assert.deepEqual(remote.calls, [{ delayMs: 1500 }]);
+  } finally {
+    await remote.close();
+  }
+});
+
 test("远端 401 → stderr 指明 token 不一致并 exit 1（不挂起）", async () => {
   const remote = await startFakeRemote({ requireAuth: `Bearer ${"d".repeat(43)}` });
   try {
@@ -380,6 +472,58 @@ test("token 文件缺失 → stderr 给指引并 exit 1", async () => {
   assert.match(text(), /token/i);
   assert.match(text(), /npm run check/);
 });
+
+test("在飞闸门：drained 只有归零才放行，超时返回 false 且不改计数", async () => {
+  const gate = createInFlightGate();
+  assert.equal(await gate.drained(10), true, "空闲时必须立即放行");
+
+  gate.enter();
+  gate.enter();
+  assert.equal(gate.count(), 2);
+
+  // 超时不得篡改计数：stderr 那行「仍有 N 个请求未完成」要靠它。
+  assert.equal(await gate.drained(50), false);
+  assert.equal(gate.count(), 2);
+
+  const pending = gate.drained(5_000);
+  gate.leave();
+  let settled = false;
+  void pending.then(() => {
+    settled = true;
+  });
+  await new Promise<void>((r) => setTimeout(r, 20));
+  assert.equal(settled, false, "还有一个在飞，不得提前放行");
+
+  gate.leave();
+  assert.equal(await pending, true, "归零后必须立即放行");
+});
+
+/**
+ * 一次性把所有行写进 stdin（写完立刻 end），再收集到进程退出为止的全部输出。
+ * 真机冒烟就是这个形状：客户端发完请求就关管道，而不是等响应再 end。
+ */
+async function runProxyToExit(opts: {
+  env: Record<string, string>;
+  lines: Array<Record<string, unknown>>;
+}): Promise<{ code: number | null; stdout: string; stderr: string; messages: Array<Record<string, any>> }> {
+  const { child, text: stderrText } = captureStderr(spawnProxy(opts.env));
+  let stdout = "";
+  child.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+
+  child.stdin.end(`${opts.lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+
+  const code = await waitExit(child, 20_000);
+  const messages: Array<Record<string, any>> = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      messages.push(JSON.parse(line));
+    } catch {
+      // 非 JSON 行由「stdout 只有 JSON-RPC」那条用例负责判红
+    }
+  }
+  return { code, stdout, stderr: stderrText(), messages };
+}
 
 /** 等 stdout 里出现满足条件的 JSON-RPC 消息（逐行解析，坏行直接失败）。 */
 function waitForLine(
