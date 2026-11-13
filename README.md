@@ -123,5 +123,7 @@ token 文件内容已含 `Bearer ` 前缀，所以整个文件就是 `Authorizat
 ## 文档
 
 - [docs/install.md](docs/install.md) —— 安装/升级/卸载、token、pi 配置细节
+- [docs/mcp-clients.md](docs/mcp-clients.md) —— **其它 MCP 客户端接进来**（Claude Code / Cursor / Cline / Codex / VS Code，以及只支持 stdio 的 Claude Desktop 怎么代理）
+- [docs/acceptance-2026-11-13.md](docs/acceptance-2026-11-13.md) —— 真机验收记录（8/8）与已知限制
 - [docs/troubleshooting.md](docs/troubleshooting.md) —— 逐项排查（未连接、401、端口占用、扩展被禁用）
 - [docs/spike-0-results.md](docs/spike-0-results.md) —— 方案闸门实测记录（签名、native 管道、`.cmd` 路径、SEA 退路）
