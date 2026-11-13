@@ -51,7 +51,10 @@ export const searchMessagesSchema = {
     .optional()
     .describe(
       `跳过前多少条（分页用），默认 0，上限 ${MAX_OFFSET}；` +
-        "超过可翻页范围时要先用更严格的过滤条件缩小结果集，而不是一直加大 offset",
+        // 这里的 30 与 read.ts 的 MAX_CONTINUE_CALLS 同源；read.ts 反向 import 会成环，故此处写字面量。
+        "但真实可达范围还受翻页预算约束：一次搜索最多 1 页首屏 + 30 页续取，即约 (1+30)×limit 条" +
+        "（limit=10 时只有约 310 条，limit=1 时只有约 31 条，远小于 2000），`offset` 超过它会被直接拒绝（BAD_REQUEST）；" +
+        "需要更靠后的结果时，先用更严格的过滤条件缩小结果集，或增大 limit，而不是一直加大 offset",
     ),
 };
 

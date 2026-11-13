@@ -360,7 +360,25 @@ test("search_messages: 翻页预算用尽仍不够（扩展老回同一个 listI
     (e: any) => {
       assert.equal(e.code, "BAD_REQUEST");
       assert.match(e.message, /offset=100 超出可翻页范围/);
-      assert.ok(e.message.includes(`上限 ${1 + MAX_CONTINUE_CALLS} 条`), `消息未说明可达上限: ${e.message}`);
+      // 文案必须区分「本次实际取到多少」与「预算决定的可达上限」，否则模型会把实取数误当结果集规模
+      const collected = 1 + MAX_CONTINUE_CALLS; // 首屏 1 条 + 每次续取 1 条
+      assert.ok(
+        e.message.includes(`本次仅取到 ${collected} 条`),
+        `消息未说明本次实际取到的条数（应为 ${collected}）: ${e.message}`,
+      );
+      assert.ok(e.message.includes(`offset=100, limit=20`), `消息未回显入参: ${e.message}`);
+      assert.ok(
+        e.message.includes(`1 页首屏 + ${MAX_CONTINUE_CALLS} 页续取`),
+        `消息未说明翻页预算页数: ${e.message}`,
+      );
+      assert.ok(
+        e.message.includes(`可达上限约为 ${REACHABLE(20)} 条`),
+        `消息未说明真正的可达上限: ${e.message}`,
+      );
+      assert.ok(
+        !e.message.includes(`上限 ${collected} 条`),
+        `不能把本次实取条数说成上限: ${e.message}`,
+      );
       return true;
     },
   );
@@ -459,6 +477,16 @@ test("search_messages: offset 在 schema 层就有上界（早期拒绝，不靠
   assert.equal(schema.safeParse(MAX_OFFSET).success, true);
   assert.equal(schema.safeParse(MAX_OFFSET + 1).success, false);
   assert.equal(schema.safeParse(-1).success, false);
+});
+
+test("search_messages: offset 描述必须声明「可达范围受翻页预算约束」，不能只写 2000", () => {
+  const desc = String(searchMessagesSchema.offset.description ?? "");
+  assert.ok(desc.includes(String(MAX_OFFSET)), `描述未说明硬上界: ${desc}`);
+  assert.match(desc, /翻页预算/, "只写 2000 会让模型不知道 limit 小时可达范围小得多");
+  assert.ok(
+    desc.includes(`(1+${MAX_CONTINUE_CALLS})×limit`),
+    `描述未给出可达上界公式: ${desc}`,
+  );
 });
 
 test("search_messages: 未知标签报 UNKNOWN_TAG 并列出可用标签，不退化成空结果", async () => {

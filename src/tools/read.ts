@@ -212,9 +212,10 @@ export async function invokeSearch(
       // 翻页预算用尽但目标窗口还没到手：宁可报错也不给「空列表/半截数据 + has_more」
       throw new BridgeError(
         "BAD_REQUEST",
-        `offset=${offset} 超出可翻页范围（上限 ${collected.length} 条）：` +
-          `单次搜索最多续取 ${MAX_CONTINUE_CALLS} 页仍未取到目标窗口。` +
-          "请缩小 offset，或先用更严格的过滤条件缩小结果集",
+        `offset=${offset} 超出可翻页范围：本次仅取到 ${collected.length} 条（offset=${offset}, limit=${limit}），` +
+          `翻页预算（1 页首屏 + ${MAX_CONTINUE_CALLS} 页续取）已用尽；` +
+          `可达上限约为 ${maxReachable(limit)} 条（=(1+${MAX_CONTINUE_CALLS})×${limit}）。` +
+          "请减小 offset、增大 limit，或先用更严格的过滤条件缩小结果集",
       );
     }
 
