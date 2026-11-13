@@ -34,9 +34,14 @@ export class FileLogger {
         fs.copyFileSync(this.#file, `${this.#file}.1`);
         fs.writeFileSync(this.#file, "");
       }
-      fs.appendFileSync(this.#file, `${new Date().toISOString()} [${level}] ${msg}\n`);
+      fs.appendFileSync(this.#file, `${new Date().toISOString()} [${level}] ${sanitize(msg)}\n`);
     } catch {
       // 日志失败不得影响主流程
     }
   }
+}
+
+/** 调用方可能传入多行内容（异常信息、邮件片段），必须压成单行，避免伪造日志行。 */
+function sanitize(msg: string): string {
+  return msg.replace(/[\r\n]+/g, " ");
 }
