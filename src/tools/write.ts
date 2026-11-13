@@ -123,23 +123,56 @@ function cleanAddresses(list: unknown): string[] {
  * **未知/名字形态的标签会被静默丢弃**（ext-messages.js 的 update），
  * 不映射就等于让 set_tags 静默失效。
  *
- * 匹配口径与 search_messages 的标签过滤一致：key 或显示名、大小写不敏感。
+ * 匹配分两级（顺序有意义）：
+ *  1) **精确大小写**匹配 key 或显示名——调用方把 key 原样抄回来时必须命中它指定的那一个；
+ *  2) 精确未命中才退回大小写不敏感匹配（`Work` / `work` 都能命中用户只建了一个的情况）。
+ *
+ * 为什么第 2 级要检测歧义：TB 允许同时存在 `Work` 与 `work` 两个标签，而它们折叠后同名。
+ * 早期实现直接 `toLowerCase()` 建 Map，后写入的会**覆盖**先写入的，于是「打 A 标签」
+ * 静默变成「打 B 标签」——回包说成功，用户看到标签错。这种情况必须报错，让调用方改用 key。
  */
 function partitionTags(tags: string[], known: Array<{ key?: unknown; tag?: unknown }>) {
-  const byName = new Map<string, string>();
+  const exact = new Map<string, string>();
+  const folded = new Map<string, Set<string>>();
+  const rememberFolded = (name: string, key: string) => {
+    const f = name.toLowerCase();
+    const set = folded.get(f) ?? new Set<string>();
+    set.add(key);
+    folded.set(f, set);
+  };
   for (const k of known ?? []) {
     const key = typeof k?.key === "string" ? k.key : "";
     if (!key) continue;
-    byName.set(key.toLowerCase(), key);
-    if (typeof k.tag === "string" && k.tag) byName.set(k.tag.toLowerCase(), key);
+    const label = typeof k.tag === "string" && k.tag ? k.tag : "";
+    exact.set(key, key);
+    if (label) exact.set(label, key);
+    rememberFolded(key, key);
+    if (label) rememberFolded(label, key);
   }
+
   const items: Array<{ input: string; key: string }> = [];
   const unknown: string[] = [];
   for (const raw of tags) {
     const input = String(raw);
-    const key = byName.get(input.trim().toLowerCase());
-    if (key) items.push({ input, key });
-    else unknown.push(input);
+    const trimmed = input.trim();
+    const direct = exact.get(trimmed);
+    if (direct) {
+      items.push({ input, key: direct });
+      continue;
+    }
+    const candidates = trimmed ? folded.get(trimmed.toLowerCase()) : undefined;
+    if (!candidates || candidates.size === 0) {
+      unknown.push(input);
+      continue;
+    }
+    if (candidates.size > 1) {
+      const keys = [...candidates].join(", ");
+      throw new BridgeError(
+        "UNKNOWN_TAG",
+        `标签名有歧义: ${input}（大小写不敏感地匹配到多个不同标签: ${keys}），请改用 tag key 精确指定`,
+      );
+    }
+    items.push({ input, key: [...candidates][0] });
   }
   return { items, unknown };
 }
@@ -169,6 +202,20 @@ export function buildDeleteArgs(ids: unknown): { messageIds: string[] } {
   return { messageIds: validateIds(ids) };
 }
 
+/**
+ * 单封草稿的文件夹路径。
+ *
+ * 字段名以**扩展（数据源）**为准：`extension/adapters/messages.js` 的 `saveMessage`
+ * 回的是拍平的 `{id, folderPath}`，不是 TB 原始的 `{id, folder}`。宿主跟随数据源，
+ * 同时保留嵌套 `folder.path` 兜底——将来扩展若改回 MessageHeader 原始形态，这里不会静默变 null。
+ */
+function pickDraftFolderPath(msg: Record<string, any>): string | null {
+  if (typeof msg.folderPath === "string") return msg.folderPath;
+  const nested = msg.folder;
+  if (nested && typeof nested.path === "string") return nested.path;
+  return null;
+}
+
 /** `messages.saveMessage` 的返回值 → 契约字段（TB 回的是 `{mode, messages[]}`）。 */
 export function shapeSavedDraft(raw: unknown) {
   const r = (raw ?? {}) as Record<string, unknown>;
@@ -180,7 +227,7 @@ export function shapeSavedDraft(raw: unknown) {
     const msg = (m ?? {}) as Record<string, any>;
     return {
       id: typeof msg.id === "string" ? msg.id : null,
-      folder_path: msg.folder && typeof msg.folder.path === "string" ? msg.folder.path : null,
+      folder_path: pickDraftFolderPath(msg),
     };
   });
   const first = messages[0];
@@ -198,6 +245,12 @@ export function shapeSavedDraft(raw: unknown) {
     out.note =
       "Thunderbird 没有回传草稿位置（IMAP 账户常见：草稿已保存，但消息分类晚于本次调用）。" +
       "请到默认账户的草稿箱确认；草稿不会自动发送。";
+  } else if (!out.draft_folder_path) {
+    // 有 MessageHeader 但没带 folder：同样不能编路径，且必须让调用方知道
+    // 「草稿确实建了，只是不知道在哪」。没有这条 note，模型会把 null 当成失败。
+    out.note =
+      "草稿已创建，但 Thunderbird 没有回传所在文件夹，无法确定草稿位置；" +
+      "请到默认账户的草稿箱确认（草稿不会自动发送）。";
   }
   return out;
 }
@@ -294,7 +347,8 @@ export function registerWriteTools(mcp: McpServer, rpc: RpcClient): void {
       title: "移动邮件",
       description:
         `把邮件移动到指定文件夹（最多 ${MAX_IDS} 封）。先解析文件夹，解析不出唯一目标会报 FOLDER_NOT_FOUND/BAD_REQUEST。` +
-        "移动到当前所在文件夹不会报错，只是什么也不会发生。",
+        "移动到当前所在文件夹不会报错，只是什么也不会发生。" +
+        "回包里的 requested/moved 都是**请求数**，不是实际移动数：Thunderbird 会对已在目标文件夹的邮件静默跳过。",
       inputSchema: moveMessageSchema,
     },
     async ({ ids, to_folder }) => {
@@ -308,8 +362,11 @@ export function registerWriteTools(mcp: McpServer, rpc: RpcClient): void {
           throw new BridgeError("FOLDER_NOT_FOUND", `文件夹解析不出 id: ${wanted}`);
         }
         await rpc.request("messages.move", { messageIds, folderId }, BULK_WRITE_TIMEOUT_MS);
+        // `moved` 是请求数：TB 对「已在目标文件夹」的邮件静默 continue，逐封核实需要
+        // move 之后再查一次 header（额外 RPC + 竞态），不值得。如实把口径写进字段与描述里。
         return okResult({
           ok: true,
+          requested: messageIds.length,
           moved: messageIds.length,
           folder_path: typeof folder?.path === "string" ? folder.path : wanted,
         });
@@ -385,15 +442,18 @@ export function registerWriteTools(mcp: McpServer, rpc: RpcClient): void {
       title: "删除邮件（按账户删除设置，通常进回收站）",
       description:
         `删除邮件（最多 ${MAX_IDS} 封）。本工具**不提供永久删除**：请求走账户的删除设置，` +
-        "多数账户是移入回收站，可以再恢复；IMAP 账户若被设为「立即删除」则由账户设置决定，桥不干预。",
+        "多数账户是移入回收站，可以再恢复；IMAP 账户若被设为「立即删除」则由账户设置决定，桥不干预。" +
+        "回包里的 requested/deleted 都是**请求数**，不是实际删除数：Thunderbird 可能对部分邮件静默跳过。",
       inputSchema: deleteMessageSchema,
     },
     async ({ ids }) => {
       try {
         const args = buildDeleteArgs(ids);
         await rpc.request("messages.delete", args, BULK_WRITE_TIMEOUT_MS);
+        // `deleted` 同 `moved`：是请求数。TB 没有批量回执，逐封核实要再查 header。
         return okResult({
           ok: true,
+          requested: args.messageIds.length,
           deleted: args.messageIds.length,
           deletion: "account_default",
           note: "已按账户的删除设置处理（通常是移入回收站）；桥没有请求永久删除。",

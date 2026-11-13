@@ -163,6 +163,61 @@ test("toTagKeys 大小写/空格容错，且同一个标签被两种写法命中
   assert.deepEqual(r.unknown, []);
 });
 
+test("toTagKeys：精确大小写优先（有两个仅大小写不同的标签时，原样写法必须命中它自己）", () => {
+  const known = [
+    { key: "$label1", tag: "Work" },
+    { key: "$label2", tag: "work" },
+  ];
+  assert.deepEqual(toTagKeys(["Work"], known).keys, ["$label1"]);
+  assert.deepEqual(toTagKeys(["work"], known).keys, ["$label2"]);
+  assert.deepEqual(toTagKeys(["$LABEL2"], known).keys, ["$label2"]);
+});
+
+test("toTagKeys：只靠大小写不敏感匹配到多个不同 key 时抛 UNKNOWN_TAG，不静默打错标签", () => {
+  const known = [
+    { key: "$label1", tag: "Work" },
+    { key: "$label2", tag: "work" },
+  ];
+  // "WORK" 与两个显示名都只差大小写，折叠后会同时指向 $label1/$label2。
+  // 早期实现用 toLowerCase() 建 Map，后写入者覆盖前者 → 调用方拿到的是错的那个 key。
+  assert.throws(
+    () => toTagKeys(["WORK"], known),
+    (e: any) => {
+      assert.ok(e instanceof BridgeError, "应为 BridgeError");
+      assert.equal(e.code, "UNKNOWN_TAG");
+      assert.match(e.message, /歧义/);
+      assert.match(e.message, /\$label1/);
+      assert.match(e.message, /\$label2/);
+      return true;
+    },
+  );
+});
+
+test("toTagKeys：多个 key 折叠同名但调用方写的是精确 key 时不报歧义", () => {
+  const known = [
+    { key: "$label1", tag: "Work" },
+    { key: "$label2", tag: "work" },
+  ];
+  assert.deepEqual(toTagKeys(["$label1", "$label2"], known).keys, ["$label1", "$label2"]);
+});
+
+test("set_tags：标签歧义时翻成 UNKNOWN_TAG，且一封都不改", async () => {
+  const { tool, rpc } = toolOf(
+    {
+      "messages.tags.list": () => [
+        { key: "$label1", tag: "Work" },
+        { key: "$label2", tag: "work" },
+      ],
+      "messages.update": () => ({}),
+    },
+    "set_tags",
+  );
+  const b = body(await tool.handler({ ids: ["1"], tags: ["WORK"] }));
+  assert.equal(b.ok, false);
+  assert.equal(b.code, "UNKNOWN_TAG");
+  assert.deepEqual(opsOf(rpc), ["messages.tags.list"], "歧义未解决前不得改任何邮件");
+});
+
 test("toTagKeys 不把未知标签当成自己（未知项保持原样回给调用方）", () => {
   const r = toTagKeys([" 不存在 "], KNOWN_TAGS);
   assert.deepEqual(r.keys, []);
@@ -247,6 +302,9 @@ test("move_message：先用 folders.resolve 拿 id，再一次性 move（不逐�
   );
   const b = body(await tool.handler({ ids: ["1", "2"], to_folder: "归档" }));
   assert.equal(b.ok, true);
+  // requested/moved 都是请求数：TB 对「已在目标文件夹」的邮件静默 continue。
+  // 字段名写成 moved 会让模型以为「移动了 2 封」是核实过的事实，所以两个都回。
+  assert.equal(b.requested, 2);
   assert.equal(b.moved, 2);
   assert.deepEqual(opsOf(rpc), ["folders.resolve", "messages.move"]);
   assert.deepEqual(rpc.calls[1][1], { messageIds: ["1", "2"], folderId: "f-archive" });
@@ -411,6 +469,7 @@ test("delete_message：只发 messages.delete，参数里只有 messageIds", asy
   const { tool, rpc } = toolOf({ "messages.delete": () => ({}) }, "delete_message");
   const b = body(await tool.handler({ ids: ["1", "2"] }));
   assert.equal(b.ok, true);
+  assert.equal(b.requested, 2, "请求数（实际删除数 TB 不回执）");
   assert.equal(b.deleted, 2);
   assert.deepEqual(opsOf(rpc), ["messages.delete"]);
   assert.deepEqual(rpc.calls[0][1], { messageIds: ["1", "2"] });
@@ -466,5 +525,15 @@ test("registerWriteTools 注册 5 个写工具，且都有 title/description/inp
     assert.ok(t.config.title, `${t.name} 缺少 title`);
     assert.ok(t.config.description, `${t.name} 缺少 description`);
     assert.ok(t.config.inputSchema, `${t.name} 缺少 inputSchema`);
+  }
+});
+
+test("move/delete 的 description 写明计数是请求数（不得再混回「实际数」口径）", () => {
+  const { tools, mcp } = fakeMcp();
+  registerWriteTools(mcp, fakeRpc() as any);
+  for (const name of ["move_message", "delete_message"]) {
+    const t = tools.find((x) => x.name === name)!;
+    assert.match(t.config.description, /请求数/, `${name} 的描述必须说清计数口径`);
+    assert.match(t.config.description, /静默跳过/, `${name} 的描述必须说清 TB 可能跳过部分邮件`);
   }
 });
