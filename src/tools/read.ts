@@ -18,11 +18,17 @@ import { getMessageSchema, listFoldersSchema, searchMessagesSchema } from "./sch
 
 export const DEFAULT_SEARCH_LIMIT = 20;
 export const MAX_SEARCH_LIMIT = 100;
-/** 单次搜索最多追加几页（防止扩展异常时死循环；每页 work 受 messagesPerPage 约束）。 */
-export const MAX_CONTINUE_CALLS = 10;
+/**
+ * 单次搜索最多追加几页（防止扩展异常时死循环；每页条数受 messagesPerPage 约束）。
+ * 30 页 × 每页上限 100 = 3000 条，足够覆盖 offset 的硬上界（2000）；
+ * 想再深就得先缩小结果集，而不是让一次调用在 TB 后台刷几百页。
+ */
+export const MAX_CONTINUE_CALLS = 30;
 export const DEFAULT_MAX_BODY_CHARS = 20_000;
 /** 读单封邮件要过磁盘/网络/解密，10s 默认超时不够。 */
 const GET_MESSAGE_TIMEOUT_MS = 30_000;
+/** abortList 只是清理：不能因为扩展卡住就把一次成功的搜索拖 10 秒。 */
+const ABORT_LIST_TIMEOUT_MS = 3_000;
 
 export type SearchInput = {
   folder?: string;
@@ -110,6 +116,7 @@ export function shapeFullMessage(msg: unknown, maxChars: number = DEFAULT_MAX_BO
   const m = (msg ?? {}) as Record<string, any>;
   const raw = typeof m.body === "string" ? m.body : "";
   const contentType = typeof m.contentType === "string" ? m.contentType : "";
+  // 判定必须用**原串**：`text/html; charset=utf-8` 也是 HTML，剥参数只用于对外展示
   const text = isHtmlType(contentType) ? htmlToText(raw) : raw;
   const truncated = text.length > maxChars;
   return {
@@ -122,11 +129,11 @@ export function shapeFullMessage(msg: unknown, maxChars: number = DEFAULT_MAX_BO
     body_text: truncated ? safeSlice(text, maxChars) : text,
     body_chars: text.length,
     body_truncated: truncated,
-    content_type: contentType || undefined,
+    content_type: mainType(contentType),
     attachments: (Array.isArray(m.attachments) ? m.attachments : []).map((a: any) => ({
       name: a?.name,
       size: a?.size,
-      content_type: a?.contentType,
+      content_type: mainType(a?.contentType),
       part_name: a?.partName,
     })),
     decryption_status: m.decryptionStatus,
@@ -150,15 +157,22 @@ export type SearchResult = ReturnType<typeof shapeSearchResult> & {
  * 分页策略（取舍写在报告里）：
  * - 首屏用 `messagesPerPage=limit`，拿 MessageList（含 listId 与 messages）；
  * - 若 `offset+limit` 超过首屏且 listId 还在，用 `messages.continueList` 续取，最多 MAX_CONTINUE_CALLS 次；
+ * - 需要多少页按 `ceil((offset+limit)/limit)` 动态算：连「1 页首屏 + MAX_CONTINUE_CALLS 页续取」都覆盖不到的
+ *   offset，在任何 RPC 之前就 BAD_REQUEST。绝不返回「messages: [] + has_more: true」这种自相矛盾的回包——
+ *   那会让模型以为「还有更多」而永远拿不到；
+ * - 循环里翻了上限仍不够（扩展一直回同一个 listId 之类）→ 同样 BAD_REQUEST，而不是给半截数据；
  * - `listId === null` 表示 TB 侧列表已取尽 → total 精确；
  * - 扩展只回数组（拿不到 listId）→ 明确降级成单页，`total_exact=false`、`pagination="single_page"`，
- *   不假装自己有分页能力。
+ *   不假装自己有分页能力；
+ * - 无论成功还是抛错，`finally` 都会把手上还活着的 listId abort 掉（见 abortSearchList）。
  */
 export async function invokeSearch(
   rpc: Pick<RpcClient, "request">,
   input: SearchInput,
 ): Promise<SearchResult> {
   const { folderPath, queryInfo, limit, offset } = buildSearchArgs(input);
+  const need = offset + limit;
+  assertOffsetReachable(limit, need);
 
   let folderId: string | undefined;
   if (folderPath) {
@@ -179,29 +193,87 @@ export async function invokeSearch(
   let listId = first.listId;
   const paged = first.paged;
   let exhausted = !paged || listId === null;
-  const need = offset + limit;
 
-  for (let i = 0; paged && listId && collected.length < need && i < MAX_CONTINUE_CALLS; i++) {
-    const next = readPage(await rpc.request<unknown>("messages.continueList", { listId }));
-    if (next.messages.length === 0) {
-      // 空页就是结束信号，不要再问
-      exhausted = true;
-      listId = null;
-      break;
+  try {
+    for (let i = 0; paged && listId && collected.length < need && i < MAX_CONTINUE_CALLS; i++) {
+      const next = readPage(await rpc.request<unknown>("messages.continueList", { listId }));
+      if (next.messages.length === 0) {
+        // 空页就是结束信号，不要再问
+        exhausted = true;
+        listId = null;
+        break;
+      }
+      collected = collected.concat(next.messages);
+      listId = next.listId;
+      if (!listId) exhausted = true;
     }
-    collected = collected.concat(next.messages);
-    listId = next.listId;
-    if (!listId) exhausted = true;
-  }
 
-  return {
-    ok: true,
-    ...shapeSearchResult(collected.slice(offset, offset + limit)),
-    total_estimate: collected.length,
-    total_exact: paged && exhausted,
-    has_more: paged && !exhausted,
-    pagination: !paged ? "single_page" : exhausted ? "exact" : "lower_bound",
-  };
+    if (paged && !exhausted && collected.length < need) {
+      // 翻页预算用尽但目标窗口还没到手：宁可报错也不给「空列表/半截数据 + has_more」
+      throw new BridgeError(
+        "BAD_REQUEST",
+        `offset=${offset} 超出可翻页范围（上限 ${collected.length} 条）：` +
+          `单次搜索最多续取 ${MAX_CONTINUE_CALLS} 页仍未取到目标窗口。` +
+          "请缩小 offset，或先用更严格的过滤条件缩小结果集",
+      );
+    }
+
+    return {
+      ok: true,
+      ...shapeSearchResult(collected.slice(offset, offset + limit)),
+      total_estimate: collected.length,
+      total_exact: paged && exhausted,
+      has_more: paged && !exhausted,
+      pagination: !paged ? "single_page" : exhausted ? "exact" : "lower_bound",
+    };
+  } finally {
+    // 抛错路径也要清理：TB 侧的 list 不会因为宿主放弃而停下来
+    await abortSearchList(rpc, listId);
+  }
+}
+
+/** 一次搜索能覆盖的条数上界：首屏 1 页 + 最多 MAX_CONTINUE_CALLS 页续取。 */
+function maxReachable(limit: number): number {
+  return (1 + MAX_CONTINUE_CALLS) * limit;
+}
+
+/**
+ * 早期拒绝：每页最多 limit 条，所以 `ceil(need/limit)` 页才够；
+ * 超过 1 + MAX_CONTINUE_CALLS 页就是物理上不可达（TB 不会一页给超过 messagesPerPage 条），
+ * 直接 BAD_REQUEST，不浪费几十次空 RPC。
+ * 这是 schema 里 `offset.max` 之外的第二道闸：直接调 invokeSearch（非 MCP 路径）也受同样约束。
+ */
+function assertOffsetReachable(limit: number, need: number): void {
+  const pagesNeeded = Math.ceil(need / limit);
+  if (pagesNeeded > 1 + MAX_CONTINUE_CALLS) {
+    throw new BridgeError(
+      "BAD_REQUEST",
+      `offset 超出可翻页范围（上限 ${maxReachable(limit)} 条）：limit=${limit} 时需要 ${pagesNeeded} 页，` +
+        `单次搜索最多翻 ${1 + MAX_CONTINUE_CALLS} 页。请缩小 offset，或先用更严格的过滤条件缩小结果集`,
+    );
+  }
+}
+
+/**
+ * 尽力而为地掐掉 TB 侧的搜索结果列表。
+ *
+ * 为什么必须有：TB 的 `startSearch` 会在**后台继续扫完整个匹配集**往 pages 里塞
+ * （ExtensionMessages.sys.mjs 的实现注释自述），我们读一页就走时那个 list 会留在扩展上下文的
+ * `Map` 里继续吃内存，而扩展是 persistent 单例 → **跨会话累积**。
+ *
+ * `listId` 为 null 说明 TB 已经把 list 从 contextLists 里删了（取尽），无需再调；
+ * 调用失败（id 已失效 / TB 没有该 API / 通道断了）只当“清理没做成”，不能影响本次搜索的结果。
+ */
+async function abortSearchList(
+  rpc: Pick<RpcClient, "request">,
+  listId: string | null,
+): Promise<void> {
+  if (!listId) return;
+  try {
+    await rpc.request("messages.abortList", { listId }, ABORT_LIST_TIMEOUT_MS);
+  } catch {
+    // 静默：清理失败不影响主返回。不写日志——listId 之外的诊断信息为 0，写多了徒增噪声。
+  }
 }
 
 /** 读单封邮件：正文已转纯文本，附件只给元信息（内容留给附件工具）。 */
@@ -266,6 +338,11 @@ function readPage(raw: unknown): { messages: any[]; listId: string | null; paged
  * TB 只认 tag key，且**未知 key 会静默返回空列表**（ExtensionMessages.sys.mjs 里
  * requiredTags 为空时直接 startList([])），所以必须先在本地把未知标签挡住并报 UNKNOWN_TAG，
  * 否则模型会得到「0 封邮件」这种看似正常的错误答案。
+ *
+ * 返回值形状就是 TB 的 `queryInfo.tags`：`{ tags: { <tagKey>: true }, mode }`
+ * （schema `TagsDetail`：`tags` 是 tagKey→bool，`mode` 是 "all" | "any"）。
+ * 这里固定 `mode: "all"` = **交集 / AND**：传多个标签就是「同时具备全部标签」，不是 OR。
+ * 不给模型留 mode 开关：两种语义混在一个参数里必然被用错，先只提供一种并写进 schema 描述。
  */
 async function resolveTags(
   rpc: Pick<RpcClient, "request">,
@@ -309,6 +386,18 @@ function assertIsoDate(field: string, value: string): string {
 
 function isHtmlType(contentType: string): boolean {
   return /^text\/html\b/i.test(contentType);
+}
+
+/**
+ * `text/html; charset=utf-8` → `text/html`。
+ *
+ * 只用于**对外展示**（content_type / attachments[].content_type）：带参数的串对模型没用还多费 token，
+ * 两种形态混着返回也不利于比较。HTML 的判定仍走 `isHtmlType(原串)`，不要用剥完的值。
+ */
+function mainType(contentType: unknown): string | undefined {
+  if (typeof contentType !== "string") return undefined;
+  const main = contentType.split(";")[0].trim().toLowerCase();
+  return main || undefined;
 }
 
 function asStringArray(v: unknown): string[] {

@@ -183,6 +183,24 @@ test("闭环：标签联想走真实 tags 适配器（tags.list 被拒 → listT
   assert.deepEqual(plain(res.messages), []);
 });
 
+test("闭环：只读一页就停时，abortList 真的穿过帧协议到达扩展（内存泄漏口子被堵上）", async () => {
+  const aborted: string[] = [];
+  const rpc = loop({
+    ...ACCOUNTS,
+    messages: {
+      query: async () => ({ id: "L9", messages: [header("1")] }),
+      abortList: async (id: string) => {
+        aborted.push(id);
+      },
+    },
+  });
+  // 首屏 1 条已经满足 limit=1 的窗口，不会继续翻页 → listId 仍活着
+  const res = await invokeSearch(rpc, { limit: 1 });
+  assert.equal(res.ok, true);
+  assert.equal(res.has_more, true);
+  assert.deepEqual(aborted, ["L9"], "宿主必须把未取尽的 listId 交给 TB abortList");
+});
+
 test("闭环：宿主只发白名单里的 op（扩展全部认得）", () => {
   const TBM = loadExtension({});
   const missing = [...ALLOWED_OPS].filter((op) => typeof TBM.handlers[op] !== "function");

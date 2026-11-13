@@ -189,7 +189,13 @@ test("messages 适配器：读 op 不是占位，占位只剩写操作/附件", 
   const src = maskComments(fs.readFileSync(file, "utf8"));
   const placeholderOps = [...src.matchAll(/notImplemented\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
   assert.ok(placeholderOps.length > 0, "没解析到任何占位 op：解析器或写法已变，护栏空转");
-  const readOps = ["messages.query", "messages.continueList", "messages.getFull", "messages.tags.list"];
+  const readOps = [
+    "messages.query",
+    "messages.continueList",
+    "messages.abortList",
+    "messages.getFull",
+    "messages.tags.list",
+  ];
   const regressed = readOps.filter((op) => placeholderOps.includes(op));
   assert.deepEqual(regressed, [], `读 op 退回占位了: ${regressed.join(", ")}`);
   const allowed = new Set([

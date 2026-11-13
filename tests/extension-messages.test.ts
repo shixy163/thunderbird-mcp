@@ -131,6 +131,53 @@ test("messages.continueList: 「No message list for id」当成结束信号（�
   );
 });
 
+// ---------- messages.abortList ----------
+
+test("messages.abortList: 把 listId 交给 TB，成功回 {aborted:true}", async () => {
+  const seen: string[] = [];
+  const TBM = loadExtension({
+    messages: {
+      abortList: async (id: string) => {
+        seen.push(id);
+      },
+    },
+  });
+  assert.deepEqual({ ...(await TBM.messages.abortList({ listId: "L1" })) }, { aborted: true });
+  assert.deepEqual(seen, ["L1"]);
+});
+
+test("messages.abortList: listId 缺失/空串时不打扰 TB（幂等成功）", async () => {
+  let called = 0;
+  const TBM = loadExtension({
+    messages: {
+      abortList: async () => {
+        called++;
+      },
+    },
+  });
+  assert.equal((await TBM.messages.abortList({})).aborted, false);
+  assert.equal((await TBM.messages.abortList({ listId: "" })).aborted, false);
+  assert.equal(called, 0);
+});
+
+test("messages.abortList: TB 抛错（list 已被删/已取尽）也当幂等成功，不向外抛", async () => {
+  const TBM = loadExtension({
+    messages: {
+      abortList: async (id: string) => {
+        throw new Error(`No message list for id ${id}. Have you reached the end of a list?`);
+      },
+    },
+  });
+  const out = await TBM.messages.abortList({ listId: "gone" });
+  assert.equal(out.aborted, false);
+  assert.equal("error" in out, false, "不要把 TB 的原始错误扩散成不可幂等的失败");
+});
+
+test("messages.abortList: 老 TB 没有该 API 时不报错（清理是可选能力）", async () => {
+  const TBM = loadExtension({ messages: {} });
+  assert.equal((await TBM.messages.abortList({ listId: "L1" })).aborted, false);
+});
+
 // ---------- messages.getFull ----------
 
 /** 真实形态的 MIME 树：根是 message/rfc822（partName ""），下面才是真正的部件。 */

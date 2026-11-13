@@ -14,6 +14,7 @@ import {
   MAX_CONTINUE_CALLS,
   DEFAULT_MAX_BODY_CHARS,
 } from "../src/tools/read.ts";
+import { MAX_OFFSET, searchMessagesSchema } from "../src/tools/schemas.ts";
 import { registerAllTools } from "../src/tools/index.ts";
 import { htmlToText } from "../src/util/text.ts";
 import { BridgeError } from "../src/protocol/errors.ts";
@@ -175,6 +176,22 @@ test("htmlToText 注释不泄漏", () => {
   assert.equal(htmlToText("<p>a<!-- 内部备注 -->b</p>"), "ab");
 });
 
+test("htmlToText: <pre> 内的空格/缩进原样保留（代码块不被压扁），周围的普通文本照常压缩", () => {
+  const html = `<p>部署说明</p><pre class="code">if (a) {
+    run(&quot;x&quot;);
+
+        // 缩进保留
+}</pre><p>结束   了</p>`;
+  assert.equal(
+    htmlToText(html),
+    '部署说明\n\nif (a) {\n    run("x");\n\n        // 缩进保留\n}\n\n结束 了',
+  );
+  // 只有 pre 的邮件：不额外加空行，只清首尾空行
+  assert.equal(htmlToText("<pre>\n a  b\n</pre>"), "a  b");
+  // 没有 pre 时行为完全不变（占位符路径不能影响普通正文）
+  assert.equal(htmlToText("<p>a   b</p>"), "a b");
+});
+
 // ---------- shapeFullMessage ----------
 
 test("shapeFullMessage: HTML 正文转纯文本，附件映射成 snake_case", () => {
@@ -200,6 +217,25 @@ test("shapeFullMessage: HTML 正文转纯文本，附件映射成 snake_case", (
   assert.deepEqual(out.cc, ["c@x"]);
   assert.deepEqual(out.recipients, ["r@x"]);
   assert.equal(out.id, "m1");
+});
+
+test("shapeFullMessage: content_type 剥成主类型（判定仍认带参数的原串）", () => {
+  const out = shapeFullMessage(
+    {
+      id: "m",
+      contentType: "text/html; charset=utf-8",
+      body: "<p>a</p><p>b</p>",
+      attachments: [
+        { name: "a.html", size: 3, contentType: "text/html; charset=UTF-8", partName: "2" },
+        { name: "b.pdf", size: 4, content_type: undefined as any, contentType: "application/pdf; name=x.pdf", partName: "3" },
+      ],
+    },
+    1000,
+  );
+  assert.equal(out.content_type, "text/html", "带参数的类型对模型没用还费 token");
+  assert.equal(out.body_text, "a\n\nb", "带参数也必须走 HTML→纯文本，不能被判定漏掉");
+  assert.equal(out.attachments[0].content_type, "text/html");
+  assert.equal(out.attachments[1].content_type, "application/pdf");
 });
 
 test("shapeFullMessage: text/plain 原样保留，超长截断并标记", () => {
@@ -260,11 +296,13 @@ test("search_messages: offset+limit 超首屏时用 continueList 补齐（分页
       assert.equal(args.listId, "L1");
       return pages[i++];
     },
+    "messages.abortList": () => ({ aborted: true }),
   });
   const res = await invokeSearch(rpc, { limit: 10, offset: 2 });
   assert.deepEqual(
     rpc.calls.map((c) => c[0]),
     ["messages.query", "messages.continueList"],
+    "取尽（listId=null）时 TB 已自己删掉列表，不需要 abortList",
   );
   assert.deepEqual(
     res.messages.map((m) => m.id),
@@ -283,6 +321,96 @@ test("search_messages: offset 超出可用条数时给空列表，不抛错", as
   assert.equal(res.has_more, false);
 });
 
+test("search_messages: offset=0 正常返回首屏（默认路径不受翻页上限影响）", async () => {
+  const rpc = fakeRpc({ "messages.query": () => ({ listId: null, messages: [hdr("1"), hdr("2")] }) });
+  const res = await invokeSearch(rpc, { limit: 10, offset: 0 });
+  assert.deepEqual(
+    res.messages.map((m) => m.id),
+    ["1", "2"],
+  );
+  assert.equal(res.ok, true);
+});
+
+/** 可翻页条数上界的精确口径（与 read.ts 的 maxReachable 同源，不在这里另起一套公式）。 */
+const REACHABLE = (limit: number) => (1 + MAX_CONTINUE_CALLS) * limit;
+
+test("search_messages: offset 超出可翻页范围时在参数层就 BAD_REQUEST，不返回「空列表 + has_more」", async () => {
+  const rpc = fakeRpc({});
+  await assert.rejects(
+    () => invokeSearch(rpc, { limit: 1, offset: MAX_OFFSET }),
+    (e: any) => {
+      assert.equal(e.code, "BAD_REQUEST");
+      assert.match(e.message, /offset 超出可翻页范围/);
+      assert.ok(e.message.includes(`上限 ${REACHABLE(1)} 条`), `消息未说明上限: ${e.message}`);
+      return true;
+    },
+  );
+  assert.equal(rpc.calls.length, 0, "越界应在任何 RPC 之前被拒（不要白跑几十页）");
+});
+
+test("search_messages: 翻页预算用尽仍不够（扩展老回同一个 listId）→ BAD_REQUEST，而不是半截数据 + has_more", async () => {
+  let n = 0;
+  const rpc = fakeRpc({
+    "messages.query": () => ({ listId: "L", messages: [hdr(`q${n++}`)] }),
+    "messages.continueList": () => ({ listId: "L", messages: [hdr(`c${n++}`)] }),
+    "messages.abortList": () => ({ aborted: true }),
+  });
+  await assert.rejects(
+    () => invokeSearch(rpc, { limit: 20, offset: 100 }),
+    (e: any) => {
+      assert.equal(e.code, "BAD_REQUEST");
+      assert.match(e.message, /offset=100 超出可翻页范围/);
+      assert.ok(e.message.includes(`上限 ${1 + MAX_CONTINUE_CALLS} 条`), `消息未说明可达上限: ${e.message}`);
+      return true;
+    },
+  );
+  assert.equal(
+    rpc.calls.filter((c) => c[0] === "messages.continueList").length,
+    MAX_CONTINUE_CALLS,
+    "翻页次数必须被硬上限仄住（不能无界）",
+  );
+  assert.deepEqual(
+    rpc.calls.filter((c) => c[0] === "messages.abortList").map((c) => c[1]),
+    [{ listId: "L" }],
+    "抛错路径也必须清理 TB 侧 list",
+  );
+});
+
+test("search_messages: 只读一页就停（listId 未取尽）时，finally 里 abortList 掐掉 TB 后台扇描", async () => {
+  const rpc = fakeRpc({
+    "messages.query": () => ({ listId: "L1", messages: [hdr("1"), hdr("2")] }),
+    "messages.abortList": () => ({ aborted: true }),
+  });
+  // limit=2 且首屏正好 2 条 → 本轮窗口已满足，不会去 continueList（“只读一页就停”）
+  const res = await invokeSearch(rpc, { limit: 2 });
+  assert.equal(res.ok, true);
+  assert.equal(res.has_more, true, "listId 还在，确实还有更多");
+  const aborts = rpc.calls.filter((c) => c[0] === "messages.abortList");
+  assert.equal(aborts.length, 1, "必须只 abort 一次（滥用 abort 会把分页路断掉）");
+  assert.deepEqual(aborts[0][1], { listId: "L1" });
+  assert.equal(aborts[0][0], "messages.abortList");
+});
+
+test("search_messages: abortList 失败不影响主返回（清理是尽力而为，不能把成功的搜索变失败）", async () => {
+  const rpc = fakeRpc({
+    "messages.query": () => ({ listId: "L1", messages: [hdr("1"), hdr("2")] }),
+    // 未注册 abortList 的 fakeRpc 会直接抛「测试未预期的 op」——正好模拟清理失败
+  });
+  const res = await invokeSearch(rpc, { limit: 2 });
+  assert.equal(res.ok, true);
+  assert.equal(res.messages.length, 2);
+  assert.equal(rpc.calls.filter((c) => c[0] === "messages.abortList").length, 1);
+});
+
+test("search_messages: listId 为 null（已取尽）时不发 abortList，不做无用 RPC", async () => {
+  const rpc = fakeRpc({ "messages.query": () => ({ listId: null, messages: [hdr("1")] }) });
+  await invokeSearch(rpc, { limit: 10 });
+  assert.equal(
+    rpc.calls.some((c) => c[0] === "messages.abortList"),
+    false,
+  );
+});
+
 test("search_messages: 扩展只回数组（拿不到 listId）时明确降级，不假装有分页", async () => {
   const rpc = fakeRpc({ "messages.query": () => [hdr("1"), hdr("2")] });
   const res = await invokeSearch(rpc, { limit: 10 });
@@ -292,17 +420,18 @@ test("search_messages: 扩展只回数组（拿不到 listId）时明确降级�
   assert.equal(res.pagination, "single_page");
 });
 
-test("search_messages: 扩展一直回同一个 listId 时不会死循环，上限后按近似值收尾", async () => {
+test("search_messages: 扩展一直回同一个 listId 时不会死循环，达到硬上限就报错收尾", async () => {
   let n = 0;
   const rpc = fakeRpc({
     "messages.query": () => ({ listId: "L", messages: [hdr(`q${n++}`)] }),
     "messages.continueList": () => ({ listId: "L", messages: [hdr(`c${n++}`)] }),
+    "messages.abortList": () => ({ aborted: true }),
   });
-  const res = await invokeSearch(rpc, { limit: 100 });
-  assert.equal(rpc.calls.length, 1 + MAX_CONTINUE_CALLS);
-  assert.equal(res.total_exact, false);
-  assert.equal(res.has_more, true);
-  assert.equal(res.pagination, "lower_bound");
+  await assert.rejects(
+    () => invokeSearch(rpc, { limit: 100 }),
+    (e: any) => e.code === "BAD_REQUEST",
+  );
+  assert.equal(rpc.calls.length, 1 + MAX_CONTINUE_CALLS + 1, "1 次 query + 上限次 continue + 1 次 abort");
 });
 
 test("search_messages: tags 用人类可读标签名，先查标签表换成 key（TB 只认 key，且未知标签会静默返回空）", async () => {
@@ -317,6 +446,19 @@ test("search_messages: tags 用人类可读标签名，先查标签表换成 key
   assert.equal(rpc.calls[0][0], "messages.tags.list");
   const tags = rpc.calls[1][1].queryInfo.tags;
   assert.deepEqual(tags, { tags: { important: true }, mode: "all" });
+});
+
+test("search_messages: 多标签是 AND（mode=\"all\"），且这个语义在 schema 描述里写明", () => {
+  const desc = String(searchMessagesSchema.tags.description ?? "");
+  assert.match(desc, /AND/, "必须显式告诉模型多个标签是交集，否则会被当成 OR");
+  assert.match(desc, /交集/);
+});
+
+test("search_messages: offset 在 schema 层就有上界（早期拒绝，不靠 RPC 阶段兜底）", () => {
+  const schema = searchMessagesSchema.offset;
+  assert.equal(schema.safeParse(MAX_OFFSET).success, true);
+  assert.equal(schema.safeParse(MAX_OFFSET + 1).success, false);
+  assert.equal(schema.safeParse(-1).success, false);
 });
 
 test("search_messages: 未知标签报 UNKNOWN_TAG 并列出可用标签，不退化成空结果", async () => {

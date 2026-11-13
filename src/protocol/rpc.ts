@@ -4,6 +4,7 @@ import { BridgeError, isErrorCode } from "./errors.ts";
 export const ALLOWED_OPS: ReadonlySet<string> = new Set([
   "messages.query",
   "messages.continueList",
+  "messages.abortList",
   "messages.getFull",
   "messages.listAttachments",
   "messages.getAttachmentFile",

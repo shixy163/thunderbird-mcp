@@ -2,7 +2,7 @@
 // 脚本加载顺序的第 4 个（在 rpc.js 之后、background.js 之前）。
 //
 // 本文件分两部分：
-//   读能力（Task 6）：messages.query / continueList / getFull / tags.list —— 真实实现
+//   读能力（Task 6）：messages.query / continueList / abortList / getFull / tags.list —— 真实实现
 //   写能力（Task 7/8）：附件、update/move/delete/saveMessage —— 仍是占位，只回 INTERNAL
 //
 // 占位不能删：宿主 ALLOWED_OPS 已包含这些 op，删掉注册会让 tests/ops-coverage 变红，
@@ -62,6 +62,31 @@ TBM.messages = {
         : [];
     const listId = page && typeof page.id === "string" && page.id !== "" ? page.id : null;
     return { listId, messages };
+  },
+
+  /**
+   * messages.abortList → 掐掉 TB 侧的搜索结果列表（={aborted:boolean}）。
+   *
+   * 为什么必须有：TB 的 startSearch 会在后台继续扫完整个匹配集往 pages 里塞，
+   * 宿主只读一页就走时那个 list 会留在扩展上下文继续吃内存，而本扩展是 persistent 单例 → 泄漏跨会话累积。
+   *
+   * 幂等是硬要求：listId 为空/已失效/TB 已经自己删了（ext-messages.js 的 abortList 走
+   * messageListTracker.getList，未知 id 会抛）都当“已经不存在”，**不报错**——
+   * 清理失败不该让一次成功的搜索变成失败。
+   */
+  async abortList({ listId } = {}) {
+    if (typeof listId !== "string" || listId === "") return { aborted: false };
+    if (!messenger.messages || typeof messenger.messages.abortList !== "function") {
+      return { aborted: false };
+    }
+    try {
+      await messenger.messages.abortList(listId);
+      return { aborted: true };
+    } catch (e) {
+      // 只回结构化的“没清成”，不回原文：错误消息里除了 listId 没有更多信息，
+      // 而它可能被写进宿主日志，不值得为它扩宽契约。
+      return { aborted: false };
+    }
   },
 
   /**
@@ -192,6 +217,7 @@ TBM.messages = {
 Object.assign(TBM.handlers, {
   "messages.query": (args) => TBM.messages.query(args),
   "messages.continueList": (args) => TBM.messages.continueList(args),
+  "messages.abortList": (args) => TBM.messages.abortList(args),
   "messages.getFull": (args) => TBM.messages.getFull(args),
   "messages.listAttachments": () => {
     throw notImplemented("messages.listAttachments");

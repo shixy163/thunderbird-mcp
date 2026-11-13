@@ -8,6 +8,13 @@ import { z } from "zod";
  * 这里不做业务判断（不排序、不摘要、不猜用户意图）。
  */
 
+/**
+ * offset 的硬上界。与 `read.ts` 的可翻页范围同口径：
+ * 1 页首屏 + 30 页续取 × 每页最多 100 条 = 3100 条，2000 留有余量且能让模型一眼看懂「不能翻太远」。
+ * 放在这里而不是 read.ts，是因为 schema 在模块求值时就要用到它（反向 import 会造成循环依赖）。
+ */
+export const MAX_OFFSET = 2000;
+
 export const listFoldersSchema = {
   account: z.string().optional().describe("账户 id 或名称；省略则返回全部账户"),
 };
@@ -31,9 +38,21 @@ export const searchMessagesSchema = {
   tags: z
     .array(z.string())
     .optional()
-    .describe("标签名或标签 key，多个标签取交集；未知标签会直接报错并列出可用标签"),
+    .describe(
+      "标签名或标签 key。**多个标签是 AND（交集，必须同时具备全部标签）**，不是 OR；" +
+        "想放宽请拆成多次搜索。未知标签会直接报错并列出可用标签",
+    ),
   limit: z.number().int().min(1).max(100).optional().describe("本页最多返回多少条，默认 20，上限 100"),
-  offset: z.number().int().min(0).optional().describe("跳过前多少条（分页用），默认 0"),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_OFFSET)
+    .optional()
+    .describe(
+      `跳过前多少条（分页用），默认 0，上限 ${MAX_OFFSET}；` +
+        "超过可翻页范围时要先用更严格的过滤条件缩小结果集，而不是一直加大 offset",
+    ),
 };
 
 export const getMessageSchema = {
