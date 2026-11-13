@@ -3,6 +3,7 @@ import type { RpcClient } from "../protocol/rpc.ts";
 import { registerAttachmentTool } from "./attachment.ts";
 import { registerContactsTool } from "./contacts.ts";
 import { registerReadTools } from "./read.ts";
+import { registerWriteTools } from "./write.ts";
 
 /**
  * 工具注册总入口：`createBridgeServer` 每建一个 MCP 会话就调一次。
@@ -16,5 +17,6 @@ export function registerAllTools(mcp: McpServer, rpc: RpcClient, deps: { saveRoo
   // saveRoot 只在这一层往上传：附件是不可逆写入磁盘，测试/部署需要把根目录钉死
   registerAttachmentTool(mcp, rpc, deps.saveRoot ? { allowedRoots: [deps.saveRoot] } : {});
   registerContactsTool(mcp, rpc);
-  // Task 8 在这里追加写操作工具。
+  // 写能力放在最后：读工具是主路径，写工具是少数场景；顺序只影响 tools/list 的展示顺序。
+  registerWriteTools(mcp, rpc);
 }

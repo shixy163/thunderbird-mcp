@@ -383,7 +383,7 @@ test("messages.tags.list: 两条路都不可用 → PERMISSION_DENIED", async ()
 
 // ---------- 占位与派发 ----------
 
-test("读 op / 附件 op 已接线（不再抛 INTERNAL），写 op 仍是占位", async () => {
+test("读 op / 附件 op / 写 op 都已接线（写 op 不再说「尚未实现」）", async () => {
   const { messenger } = fullMessenger(mimeTree());
   (messenger.messages as any).query = async () => ({ id: null, messages: [header("1")] });
   const TBM = loadExtension(messenger);
@@ -400,16 +400,17 @@ test("读 op / 附件 op 已接线（不再抛 INTERNAL），写 op 仍是占位
     assert.doesNotMatch(r.message, /尚未实现/);
   }
 
-  for (const op of [
-    "messages.listAttachments",
-    "messages.update",
-    "messages.move",
-    "messages.delete",
-    "messages.saveMessage",
-  ]) {
+  // Task 8 把四个写 op 换成了真实实现：空参数是参数错，不是「尚未实现」
+  for (const op of ["messages.update", "messages.move", "messages.delete", "messages.saveMessage"]) {
     const r = await TBM.dispatch({ t: "req", id: "r2", op, args: {} });
-    assert.equal(r.ok, false, `${op} 仍应是占位`);
-    assert.equal(r.code, "INTERNAL");
-    assert.match(r.message, /尚未实现/);
+    assert.equal(r.ok, false, `${op} 应拒绝空参数`);
+    assert.equal(r.code, "BAD_REQUEST");
+    assert.doesNotMatch(r.message, /尚未实现/);
   }
+
+  // 占位只剩 listAttachments
+  const r = await TBM.dispatch({ t: "req", id: "r3", op: "messages.listAttachments", args: {} });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "INTERNAL");
+  assert.match(r.message, /尚未实现/);
 });

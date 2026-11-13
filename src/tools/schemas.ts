@@ -15,6 +15,62 @@ import { z } from "zod";
  */
 export const MAX_OFFSET = 2000;
 
+/** 写操作单次最多处理多少封：超过就必须拆成多次调用，避免一次请求挂着几十秒。 */
+export const MAX_IDS = 100;
+
+/**
+ * 写工具入参 schema。
+ *
+ * 注意：`ids` **刻意不加** `.min(1)/.max(MAX_IDS)`。MCP SDK 在入参不过 zod 时回的是
+ * JSON-RPC 协议错误（-32602），模型拿不到 `{ok:false, code}` 就没法判断「是重试还是改参数」；
+ * 把数量校验全部收在 `validateIds()` 里，错误形态才能和其他失败一致。schema 只负责类型。
+ */
+export const writeIdsSchema = {
+  ids: z
+    .array(z.union([z.string(), z.number()]))
+    .describe(`邮件 id 列表（来自 search_messages 或 get_message），1-${MAX_IDS} 条；空数组或超上限会回 BAD_REQUEST`),
+};
+
+export const createDraftSchema = {
+  to: z.array(z.string()).optional().describe('收件人列表，如 ["张三 <a@b.c>"]；可以留空（只存草稿，不发送）'),
+  cc: z.array(z.string()).optional().describe("抄送列表"),
+  bcc: z.array(z.string()).optional().describe("密送列表"),
+  subject: z.string().describe("主题；可以是空串，但字段必须有"),
+  body_text: z.string().describe("纯文本正文（未提供 body_html 时就是正文）"),
+  body_html: z
+    .string()
+    .optional()
+    .describe("HTML 正文；提供时默认按 HTML 存，除非显式 is_plain_text=true"),
+  is_plain_text: z
+    .boolean()
+    .optional()
+    .describe("是否按纯文本存。省略时：给了 body_html 就按 HTML，否则按纯文本；" + "显式 false 必须同时给 body_html"),
+};
+
+export const moveMessageSchema = {
+  ids: writeIdsSchema.ids,
+  to_folder: z.string().describe("目标文件夹（路径或 id，如 /Archives、归档）；同名文件夹会要求加账号名"),
+};
+
+export const markReadSchema = {
+  ids: writeIdsSchema.ids,
+  read: z.boolean().describe("true 标记为已读，false 标记为未读"),
+};
+
+export const setTagsSchema = {
+  ids: writeIdsSchema.ids,
+  tags: z
+    .array(z.string())
+    .describe(
+      "标签名或标签 key（来自 messages.tags.list）。**替换**原有标签，不是追加；" +
+        "未知标签不会生效，会在返回的 unknown_tags 里原样列出；全部未知时直接报 UNKNOWN_TAG",
+    ),
+};
+
+export const deleteMessageSchema = {
+  ids: writeIdsSchema.ids,
+};
+
 export const listFoldersSchema = {
   account: z.string().optional().describe("账户 id 或名称；省略则返回全部账户"),
 };

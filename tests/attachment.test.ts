@@ -406,11 +406,12 @@ test("get_attachment 把失败翻译成结构化错误（不抛给 MCP 传输层
   assert.equal(body.code, "MESSAGE_NOT_FOUND");
 });
 
-test("registerAllTools 注册全部 5 个工具（顺序稳定）", () => {
+test("registerAllTools 里读/附件工具的顺序稳定（完整集合由 negative.test.ts 管）", () => {
   const { tools, mcp } = fakeMcp();
   registerAllTools(mcp, chunkedRpc(Buffer.from("")) as any);
+  // 只钉前 5 个：写工具的完整集合断言在 tests/negative.test.ts，两处都写全量会各漂各的
   assert.deepEqual(
-    tools.map((x) => x.name),
+    tools.map((x) => x.name).slice(0, 5),
     ["list_folders", "search_messages", "get_message", "get_attachment", "search_addressbook"],
   );
 });

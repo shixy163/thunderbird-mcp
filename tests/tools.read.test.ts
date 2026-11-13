@@ -600,7 +600,19 @@ test("registerAllTools 是唯一的注册入口（server.ts 不再内联工具�
   registerAllTools(mcp, fakeRpc() as any);
   assert.deepEqual(
     tools.map((t) => t.name),
-    ["list_folders", "search_messages", "get_message", "get_attachment", "search_addressbook"],
+    [
+      "list_folders",
+      "search_messages",
+      "get_message",
+      "get_attachment",
+      "search_addressbook",
+      // Task 8 的写工具（集合断言在 tests/negative.test.ts，这里是顺序护栏）
+      "create_draft",
+      "move_message",
+      "mark_read",
+      "set_tags",
+      "delete_message",
+    ],
   );
 });
 

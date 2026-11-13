@@ -184,7 +184,7 @@ test("扩展注册的 op 都在 ALLOWED_OPS 里（不允许扩展私开宿主不
  * 静态读源码断言，避免有人在后续任务里把真实实现又改回 notImplemented 而没人发现
  * （ops-coverage 只查「有没有注册」，不查「注册的是不是空壳」）。
  */
-test("messages 适配器：已实现的 op 不是占位，占位只剩写操作", () => {
+test("messages 适配器：已实现的 op 不是占位，占位只剩 listAttachments", () => {
   const file = path.join(EXT_DIR, "adapters", "messages.js");
   assert.ok(fs.existsSync(file), `找不到 ${file}`);
   const src = maskComments(fs.readFileSync(file, "utf8"));
@@ -197,16 +197,15 @@ test("messages 适配器：已实现的 op 不是占位，占位只剩写操作"
     "messages.getFull",
     "messages.tags.list",
     "messages.getAttachmentFile",
-  ];
-  const regressed = implementedOps.filter((op) => placeholderOps.includes(op));
-  assert.deepEqual(regressed, [], `已实现的 op 退回占位了: ${regressed.join(", ")}`);
-  const allowed = new Set([
-    "messages.listAttachments",
+    // Task 8：写能力换成了真实实现，不能再退回占位
     "messages.update",
     "messages.move",
     "messages.delete",
     "messages.saveMessage",
-  ]);
+  ];
+  const regressed = implementedOps.filter((op) => placeholderOps.includes(op));
+  assert.deepEqual(regressed, [], `已实现的 op 退回占位了: ${regressed.join(", ")}`);
+  const allowed = new Set(["messages.listAttachments"]);
   const unexpected = placeholderOps.filter((op) => !allowed.has(op));
   assert.deepEqual(unexpected, [], `出现了任务外的占位 op: ${unexpected.join(", ")}`);
 });

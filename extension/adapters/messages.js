@@ -4,10 +4,15 @@
 // 本文件分三部分：
 //   读能力（Task 6）：messages.query / continueList / abortList / getFull / tags.list —— 真实实现
 //   附件（Task 7）：messages.getAttachmentFile + attachment.chunk —— 真实实现（带 LRU 字节缓存）
-//   写能力（Task 8）：update/move/delete/saveMessage、listAttachments —— 仍是占位，只回 INTERNAL
+//   写能力（Task 8）：saveMessage / update / move / delete —— 真实实现；listAttachments 仍是占位
 //
 // 占位不能删：宿主 ALLOWED_OPS 已包含这些 op，删掉注册会让 tests/ops-coverage 变红，
 // 且真机调用会退化成 "未知 op" 的 BAD_REQUEST（比 INTERNAL 更难诊断）。
+//
+// 写能力的三条硬约束（改这段代码前先读 tests/negative.test.ts）：
+//   1) 不提供任何发信路径——manifest 没申请发信权限，这里也不调发信 API；
+//   2) 删信只走账户的删除设置（删信 API 的第二个参数是 options，其中带永久删除开关，本桥不传）；
+//   3) 每个写 op 都自己校验一遍参数，且一次调用最多 100 封——宿主之外也可能有调用方。
 //
 // 纪律：只做 messenger.* → DTO 的映射，不做业务判断（不排序、不摘要、不转纯文本——
 // HTML→纯文本在宿主 src/util/text.ts，好单测也好复用）。
@@ -22,6 +27,31 @@ function isNotFound(e) {
   return /Message not found/i.test(String(e && e.message));
 }
 
+/**
+ * 写操作的错误翻译。
+ *
+ * TB 的原始来源（parent/ext-messages.js）：
+ *   `Message not found: <id>.`（update）
+ *   `Messages in "<folder>" cannot be deleted` / `cannot be moved`
+ *   `Operation not permitted for external messages`（搜索结果里的虚拟邮件没有 folder）
+ *   `Error updating/deleting message: <原因>` / `messages.saveMessage failed: <原因>`（兜底 → INTERNAL）
+ * 翻译不出来的不猜：原样抛出，由 TBM.normalizeError 降级成 INTERNAL。
+ */
+function toWriteError(op, e) {
+  const msg = String((e && e.message) || e);
+  if (isNotFound(e)) return TBM.error("MESSAGE_NOT_FOUND", `${op}: ${msg}`);
+  if (/cannot be deleted|cannot be moved/i.test(msg)) {
+    return TBM.error("PERMISSION_DENIED", `${op}: ${msg}`);
+  }
+  if (/Operation not permitted for external messages/i.test(msg)) {
+    return TBM.error("BAD_REQUEST", `${op}: 该邮件没有落地到文件夹（外部/虚拟邮件），不能直接修改: ${msg}`);
+  }
+  if (/Folder not found|Message list .* not found/i.test(msg)) {
+    return TBM.error("FOLDER_NOT_FOUND", `${op}: ${msg}`);
+  }
+  return e;
+}
+
 // ---------------- 附件（Task 7） ----------------
 //
 // 协议分两段：getAttachmentFile 只回 {size, chunkSize, totalChunks}，字节留在本进程缓存里，
@@ -31,6 +61,8 @@ function isNotFound(e) {
 // 而 base64 还要膨胀 4/3 —— 一个 2MB 的附件就会把帧撑爆。256KB 一块 → 约 349KB base64，安全。
 TBM.ATTACHMENT_CHUNK_SIZE = 256 * 1024; // 与宿主 src/util/chunk.ts 的 CHUNK_SIZE 同源
 TBM.MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** 写操作单次最多处理多少封：与宿主 src/tools/schemas.ts 的 MAX_IDS 同源（扩展侧也自己挡一次）。 */
+TBM.MAX_WRITE_IDS = 100;
 TBM.ATTACHMENT_CACHE_MAX_ENTRIES = 3;
 TBM.ATTACHMENT_CACHE_MAX_BYTES = 120 * 1024 * 1024;
 /**
@@ -432,6 +464,202 @@ TBM.messages = {
     const end = Math.min(start + hit.chunkSize, hit.size);
     return { index, base64: TBM.bytesToBase64(hit.bytes.subarray(start, end)) };
   },
+
+  // ---------------- 写能力（Task 8） ----------------
+  //
+  // 这一层只做「参数校验 + messenger.* 映射」。业务语义（哪些标签算已知、哪些 id 可操作）
+  // 在宿主 src/tools/write.ts 里；这里挡的是「宿主之外也可能来的调用方」和 TB 的真实契约差异。
+
+  /**
+   * messages.saveMessage → {mode, saved, messages: [{id, folderPath}]}
+   *
+   * TB 的真实返回值是 `{mode, messages: MessageHeader[]}`（ext-messages.js 的
+   * MsgOperationWrapper.doMsgOperation），**不是** {id, folder}。messages 可能是空数组：
+   * IMAP 账户的草稿先 APPEND 再等消息分类（msgsClassified），分类慢于 sendMsg 的 resolve
+   * 时就拿不到 header。此时「存在哪个文件夹」只能如实回 null，不能编一个路径给模型。
+   *
+   * mode 被钉死在 draft：template 模式下重复打开会把草稿当模板，本桥只承诺「草稿」。
+   */
+  async saveMessage({ details, options } = {}) {
+    const mode = options && options.mode != null ? options.mode : "draft";
+    if (mode !== "draft") {
+      throw TBM.error("BAD_REQUEST", `只支持 mode=draft（收到 ${String(mode)}）`);
+    }
+    const safe = TBM.messages.assertDraftDetails(details);
+
+    let saved;
+    try {
+      saved = await messenger.messages.saveMessage(safe, { mode: "draft" });
+    } catch (e) {
+      throw toWriteError("messages.saveMessage", e);
+    }
+
+    const list = saved && Array.isArray(saved.messages) ? saved.messages : null;
+    if (!list) {
+      throw TBM.error("INTERNAL", "messages.saveMessage 未返回 messages 数组（契约已变）");
+    }
+    const messages = list.map((m) => ({
+      id: m && typeof m.id === "string" ? m.id : null,
+      folderPath: m && m.folder && typeof m.folder.path === "string" ? m.folder.path : null,
+    }));
+    return {
+      mode: saved && typeof saved.mode === "string" ? saved.mode : "draft",
+      saved: messages.length,
+      messages,
+    };
+  },
+
+  /**
+   * NewMessageDetails 白名单化 + 校验。
+   * 只挑认识的字段透传：多余字段被丢掉会让调用方以为生效了，所以显式拒绝而不是忽略。
+   */
+  assertDraftDetails(details) {
+    if (!details || typeof details !== "object" || Array.isArray(details)) {
+      throw TBM.error("BAD_REQUEST", "缺少 details");
+    }
+    if (typeof details.subject !== "string") {
+      throw TBM.error("BAD_REQUEST", "缺少 subject（可以是空串，但必须是字符串）");
+    }
+    if (details.attachments != null) {
+      throw TBM.error("BAD_REQUEST", "v1 不支持在草稿里带附件");
+    }
+
+    const out = { subject: details.subject };
+    for (const field of ["to", "cc", "bcc"]) {
+      const v = details[field];
+      if (v == null) {
+        out[field] = [];
+        continue;
+      }
+      if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || x.trim() === "")) {
+        throw TBM.error("BAD_REQUEST", `${field} 必须是非空字符串数组`);
+      }
+      out[field] = v.slice();
+    }
+
+    const html = typeof details.body === "string" ? details.body : "";
+    const plain = typeof details.plainTextBody === "string" ? details.plainTextBody : "";
+    // TB 的默认是 `isPlainText = !details.body`；这里同口径，不自己发明第三种默认。
+    const isPlain = details.isPlainText == null ? html === "" : details.isPlainText === true;
+    if (isPlain) {
+      out.isPlainText = true;
+      out.plainTextBody = plain;
+    } else {
+      if (html === "") {
+        throw TBM.error("BAD_REQUEST", "isPlainText=false 时必须有 body（HTML）");
+      }
+      out.isPlainText = false;
+      out.body = html;
+    }
+    return out;
+  },
+
+  /**
+   * messages.update → {}。
+   *
+   * TB 的 update 是**单封**的（没有批量），且 `newProperties.read !== null` 这种写法意味着
+   * 「没给的属性归一化成 null 后被跳过」——所以只透传调用方真正给的属性，绝不补默认值，
+   * 否则 mark_read 会顺手把 flagged/junk 也改成 false。
+   *
+   * tags 只认 key（tag key 不合法时 TB 用 `MailServices.tags.isValidKey` **静默丢弃**），
+   * 名字→key 的映射在宿主 set_tags 里做（它已经读过 tags.list）。
+   */
+  async update({ messageId, newProperties } = {}) {
+    if (typeof messageId !== "string" || messageId.trim() === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 messageId");
+    }
+    const props = TBM.messages.assertMessageProperties(newProperties);
+    try {
+      await messenger.messages.update(messageId, props);
+    } catch (e) {
+      throw toWriteError("messages.update", e);
+    }
+    return {};
+  },
+
+  /** MessageProperties 白名单校验（read/flagged/junk/tags）。 */
+  assertMessageProperties(newProperties) {
+    if (!newProperties || typeof newProperties !== "object" || Array.isArray(newProperties)) {
+      throw TBM.error("BAD_REQUEST", "缺少 newProperties");
+    }
+    const allowed = ["read", "flagged", "junk", "tags"];
+    const out = {};
+    for (const key of Object.keys(newProperties)) {
+      if (!allowed.includes(key)) {
+        throw TBM.error("BAD_REQUEST", `不支持的属性: ${key}（只允许 ${allowed.join("/")}）`);
+      }
+      const v = newProperties[key];
+      if (v == null) continue;
+      if (key === "tags") {
+        if (!Array.isArray(v) || v.some((t) => typeof t !== "string" || t === "")) {
+          throw TBM.error("BAD_REQUEST", "tags 必须是非空字符串数组");
+        }
+        out.tags = v.slice();
+      } else {
+        if (typeof v !== "boolean") {
+          throw TBM.error("BAD_REQUEST", `${key} 必须是布尔值`);
+        }
+        out[key] = v;
+      }
+    }
+    if (Object.keys(out).length === 0) {
+      throw TBM.error("BAD_REQUEST", "newProperties 为空：没有任何要修改的属性");
+    }
+    return out;
+  },
+
+  /**
+   * messages.move → {}。
+   *
+   * 本扩展是 MV2，schema 允许第二个参数是 MailFolder 对象或 MailFolderId；
+   * getFolder() 对字符串走 `{folderId}`。宿主已经用 folders.resolve 拿到 id，这里只认字符串 id，
+   * 免得宿主传半截对象时 TB 抛一个难读的 JSON 序列化错。
+   */
+  async move({ messageIds, folderId } = {}) {
+    const ids = TBM.messages.assertIds(messageIds, "messages.move");
+    if (typeof folderId !== "string" || folderId.trim() === "") {
+      throw TBM.error("BAD_REQUEST", "缺少 folderId（先用 folders.resolve 解析路径）");
+    }
+    try {
+      await messenger.messages.move(ids, folderId);
+    } catch (e) {
+      throw toWriteError("messages.move", e);
+    }
+    return {};
+  },
+
+  /**
+   * messages.delete → {}。
+   *
+   * **只传 messageIds，不传第二个参数**：delete 的 options 里有永久删除开关，
+   * 传了就等于把「不可恢复」交给调用方，而本桥的定位是「v1 全部可恢复」。
+   * 不传 = 按账户的删除设置执行（多数账户是移入回收站）。
+   */
+  async remove({ messageIds } = {}) {
+    const ids = TBM.messages.assertIds(messageIds, "messages.delete");
+    try {
+      await messenger.messages.delete(ids);
+    } catch (e) {
+      throw toWriteError("messages.delete", e);
+    }
+    return {};
+  },
+
+  /** 写操作的 id 列表护栏：非空、≤100、全为非空字符串。 */
+  assertIds(messageIds, op) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) {
+      throw TBM.error("BAD_REQUEST", `${op}: messageIds 不能为空`);
+    }
+    if (messageIds.length > TBM.MAX_WRITE_IDS) {
+      throw TBM.error("BAD_REQUEST", `${op}: messageIds 最多 ${TBM.MAX_WRITE_IDS} 条`);
+    }
+    for (const id of messageIds) {
+      if (typeof id !== "string" || id === "") {
+        throw TBM.error("BAD_REQUEST", `${op}: messageIds 只能是非空字符串`);
+      }
+    }
+    return messageIds.slice();
+  },
 };
 
 Object.assign(TBM.handlers, {
@@ -444,17 +672,9 @@ Object.assign(TBM.handlers, {
   },
   "messages.getAttachmentFile": (args) => TBM.messages.getAttachmentFile(args),
   "attachment.chunk": (args) => TBM.messages.attachmentChunk(args),
-  "messages.update": () => {
-    throw notImplemented("messages.update");
-  },
-  "messages.move": () => {
-    throw notImplemented("messages.move");
-  },
-  "messages.delete": () => {
-    throw notImplemented("messages.delete");
-  },
-  "messages.saveMessage": () => {
-    throw notImplemented("messages.saveMessage");
-  },
+  "messages.update": (args) => TBM.messages.update(args),
+  "messages.move": (args) => TBM.messages.move(args),
+  "messages.delete": (args) => TBM.messages.remove(args),
+  "messages.saveMessage": (args) => TBM.messages.saveMessage(args),
   "messages.tags.list": (args) => TBM.messages.tagsList(args),
 });
