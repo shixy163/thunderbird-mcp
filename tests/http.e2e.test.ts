@@ -11,6 +11,7 @@ import { startHttp } from "../src/bridge/http.ts";
 import { BridgeError } from "../src/protocol/errors.ts";
 import { RpcClient } from "../src/protocol/rpc.ts";
 import { FileLogger } from "../src/bridge/log.ts";
+import { createBridgeServer } from "../src/bridge/server.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -476,6 +477,192 @@ test("不带 session id 的业务请求返回 400（不是 500、不崩溃）", 
 
   // 进程仍然健康：随后正常 initialize 必须成功。
   assert.equal((await mcpPost(port, INIT)).status, 200, "400 之后服务应仍然可用");
+});
+
+function mcpDelete(port: number, sessionId: string): Promise<Response> {
+  return fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "DELETE",
+    headers: {
+      accept: "application/json, text/event-stream",
+      authorization: AUTH,
+      "mcp-session-id": sessionId,
+    },
+  });
+}
+
+/** 裸 TCP 请求：用来声明一个巨大的 Content-Length（fetch 不允许伪造）。 */
+function rawRequest(port: number, head: string, body: string = ""): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: "127.0.0.1", port }, () => {
+      socket.write(head);
+      if (body) socket.write(body);
+    });
+    let buf = "";
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(buf);
+    };
+    socket.setTimeout(5000, () => (buf ? done() : reject(new Error("raw 请求超时"))));
+    socket.on("data", (c: Buffer) => (buf += c.toString("utf8")));
+    socket.on("end", done);
+    socket.on("close", done);
+    // 服务端提前 413 并关闭连接时，客户端可能先收到 EPIPE；已拿到的响应仍然有效。
+    socket.on("error", (e: Error) => (buf ? done() : reject(e)));
+  });
+}
+
+async function waitForLog(logFile: string, pattern: RegExp, ms = 4000): Promise<string> {
+  for (let i = 0; i < ms / 25; i++) {
+    const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
+    if (pattern.test(log)) return log;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`日志未在 ${ms}ms 内匹配 ${pattern}：\n${fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "(无日志)"}`);
+}
+
+test("DELETE /mcp 结束会话后，同一 session id 再用 → 404", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+  const sid = await handshake(port);
+
+  const del = await mcpDelete(port, sid);
+  assert.equal(del.status, 200, `DELETE 应成功，实际 ${del.status}`);
+  await del.text();
+
+  const reuse = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid });
+  assert.equal(reuse.status, 404, "DELETE 之后的旧 sid 必须 404");
+  await reuse.text();
+  assert.match(fs.readFileSync(b.logFile, "utf8"), new RegExp(`mcp session ${sid} closed`), "onclose 应清掉会话");
+});
+
+test("空闲 TTL：超过 TTL 未活动的会话被清扫，再用即 404", async (t) => {
+  // 80ms TTL 是测试缝隙，生产默认 30 分钟。
+  const b = bootBridge({ env: { TBMAIL_SESSION_TTL_MS: "80" } });
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+  const sid = await handshake(port);
+
+  // 刚握手完仍然可用（证明不是一开始就没了）
+  const fresh = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid });
+  assert.equal(fresh.status, 200, "TTL 内应仍然可用");
+  await fresh.text();
+
+  const log = await waitForLog(b.logFile, new RegExp(`evict session=${sid} reason=idle`));
+  assert.match(log, /reason=idle/);
+  assert.doesNotMatch(log, new RegExp(TOKEN), "日志不得包含 token");
+
+  const stale = await mcpPost(port, { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }, { sessionId: sid });
+  assert.equal(stale.status, 404, "被 TTL 清扫的 sid 必须 404");
+  await stale.text();
+
+  // 清扫完服务仍健康：新会话照常可建。
+  assert.ok(await handshake(port), "TTL 清扫后仍应能新建会话");
+});
+
+test("会话上限：超限淘汰最久未活动者，服务仍能接受新 initialize", async (t) => {
+  const b = bootBridge({ env: { TBMAIL_MAX_SESSIONS: "2" } });
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const sid1 = await handshake(port);
+  const sid2 = await handshake(port);
+  const sid3 = await handshake(port);
+  assert.equal(new Set([sid1, sid2, sid3]).size, 3, "三个会话应互不相同");
+
+  // sid1 最久未活动 → 建 sid3 时被淘汰
+  const evicted = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid1 });
+  assert.equal(evicted.status, 404, "最早的 sid 必须被容量淘汰（404）");
+  await evicted.text();
+
+  const kept = await mcpPost(port, { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }, { sessionId: sid2 });
+  assert.equal(kept.status, 200, "较新的 sid 应仍然可用");
+  await kept.text();
+
+  const log = await waitForLog(b.logFile, /evict session=.+ reason=capacity/);
+  assert.match(log, /reason=capacity/, "容量淘汰必须写日志");
+  assert.doesNotMatch(log, new RegExp(TOKEN), "日志不得包含 token");
+
+  // 仍然能接受新的 initialize（不是把服务打死）
+  const sid4 = await handshake(port);
+  assert.ok(sid4, "超限后仍应能建立新会话");
+});
+
+test("请求体超限：声明超长 Content-Length 立即 413，且连接被关闭（不半开）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const head = [
+    "POST /mcp HTTP/1.1",
+    `host: 127.0.0.1:${port}`,
+    `authorization: ${AUTH}`,
+    "content-type: application/json",
+    "accept: application/json, text/event-stream",
+    "content-length: 999999999",
+    "\r\n",
+  ].join("\r\n");
+
+  const response = await rawRequest(port, head, '{"jsonrpc":"2.0"');
+  assert.match(response, /^HTTP\/1\.1 413/, `应是 413，实际:\n${response.slice(0, 300)}`);
+  assert.match(response, /payload too large/);
+  assert.match(response, /connection: close/i, "413 必须告知客户端连接将关闭");
+
+  // 连接关闭后服务仍健康
+  assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200);
+});
+
+test("单元素批处理 [initialize] 也按 initialize 处理（不再误报需要 session id）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const res = await mcpPost(port, [INIT]);
+  assert.equal(res.status, 200, "[initialize] 应被当作 initialize");
+  const sid = res.headers.get("mcp-session-id");
+  assert.ok(sid, "批处理 initialize 也应返回 mcp-session-id");
+  await res.text();
+});
+
+test("清扫定时器已 unref：只有它时不会阻止宿主进程退出", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tbmail-unref-"));
+  const logger = new FileLogger(path.join(dir, "b.log"));
+  const rpc = new RpcClient(() => {});
+
+  // 直接观测 startHttp 内部那个 interval：unref 生效则 hasRef() === false，
+  // 即事件循环不会为它多活一拍（等价于「只有该 timer 时进程能退出」）。
+  const captured: NodeJS.Timeout[] = [];
+  const realSetInterval = globalThis.setInterval;
+  globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+    const timer = realSetInterval(...args);
+    captured.push(timer);
+    return timer;
+  }) as typeof setInterval;
+
+  try {
+    const handle = await startHttp({
+      createServer: () => createBridgeServer({ rpc }),
+      rpc,
+      token: TOKEN,
+      port: 0,
+      logger,
+      sessionTtlMs: 60_000,
+    });
+    try {
+      assert.ok(captured.length >= 1, "startHttp 应建立空闲清扫定时器");
+      for (const timer of captured) {
+        assert.equal(timer.hasRef(), false, "清扫定时器必须 unref()，否则会拖住宿主进程退出");
+      }
+    } finally {
+      await handle.close();
+    }
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("收尾：没有残留子进程", () => {

@@ -24,6 +24,11 @@ export class FileLogger {
     this.#write("INFO", msg);
   }
 
+  /** 可恢复/非致命的异常情况（如 MCP SDK 的正常 4xx 拒绝、会话被淘汰）。 */
+  warn(msg: string): void {
+    this.#write("WARN", msg);
+  }
+
   error(msg: string): void {
     this.#write("ERROR", msg);
   }

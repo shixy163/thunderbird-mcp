@@ -16,6 +16,10 @@ import { startHttp, type HttpHandle } from "./http.ts";
 
 /** 15s 一次心跳；TBMAIL_HEARTBEAT_MS 只作测试缝隙（缺省仍是 15s）。 */
 const HEARTBEAT_MS = positiveInt(process.env.TBMAIL_HEARTBEAT_MS) ?? 15_000;
+/** 会话空闲 TTL；缺省 30 分钟（http.ts 的 DEFAULT_SESSION_TTL_MS），测试用小值。 */
+const SESSION_TTL_MS = positiveInt(process.env.TBMAIL_SESSION_TTL_MS) ?? undefined;
+/** 会话上限；缺省 8（http.ts 的 DEFAULT_MAX_SESSIONS）。 */
+const MAX_SESSIONS = positiveInt(process.env.TBMAIL_MAX_SESSIONS) ?? undefined;
 
 function arg(name: string, dflt?: string): string | undefined {
   const flag = `--${name}`;
@@ -122,7 +126,15 @@ if (port === null) {
 const token = loadToken(tokenFile);
 try {
   // 每个会话一个 McpServer 实例（单 transport = 单会话会让客户端重连直接 400）。
-  http = await startHttp({ createServer: () => createBridgeServer({ rpc }), rpc, token, port, logger });
+  http = await startHttp({
+    createServer: () => createBridgeServer({ rpc }),
+    rpc,
+    token,
+    port,
+    logger,
+    sessionTtlMs: SESSION_TTL_MS,
+    maxSessions: MAX_SESSIONS,
+  });
 } catch (e) {
   logger.error(`HTTP 启动失败(port=${port}): ${String(e)}`);
   process.exit(1);
