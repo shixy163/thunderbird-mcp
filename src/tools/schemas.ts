@@ -19,6 +19,33 @@ export const MAX_OFFSET = 2000;
 export const MAX_IDS = 100;
 
 /**
+ * 邮件 id 的真实类型：**由 Thunderbird 决定**，不由本桥决定。
+ *
+ * 真机取证（TB 159）：`search_messages` 回的 `messages[].id` 是 **number**（如 `1`），
+ * 而 schema 曾只声明 string → `get_message {id: 1}` 被 MCP SDK 以 -32602 拒掉，
+ * 表现为「能搜到却读不出」。所以所有 id 入参都声明成双类型。
+ *
+ * **不做类型转换**：把 number 转成 string 再发给 TB 是没验证过的路径（很可能得到
+ * 「Message not found」），转换等于用一个新故障换掉旧故障。拿到的 id 原样回传即可用。
+ */
+export const messageIdSchema = z.union([z.string(), z.number()]);
+
+export type MessageId = z.infer<typeof messageIdSchema>;
+
+/**
+ * 校验并**原样**返回一个邮件 id；非法（空串/空白/非有限数字/其它类型）返回 null。
+ *
+ * 只做「能用不能用」的判定，不做 string ↔ number 转换——理由见 `messageIdSchema`。
+ * string 会 trim（模型常带空格），number 保持数值不变。
+ */
+export function asMessageId(raw: unknown): MessageId | null {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+/**
  * 写工具入参 schema。
  *
  * 注意：`ids` **刻意不加** `.min(1)/.max(MAX_IDS)`。MCP SDK 在入参不过 zod 时回的是
@@ -27,7 +54,7 @@ export const MAX_IDS = 100;
  */
 export const writeIdsSchema = {
   ids: z
-    .array(z.union([z.string(), z.number()]))
+    .array(messageIdSchema)
     .describe(`邮件 id 列表（来自 search_messages 或 get_message），1-${MAX_IDS} 条；空数组或超上限会回 BAD_REQUEST`),
 };
 
@@ -115,7 +142,10 @@ export const searchMessagesSchema = {
 };
 
 export const getMessageSchema = {
-  id: z.string().describe("邮件 id（来自 search_messages 的 messages[].id）"),
+  id: messageIdSchema.describe(
+    "邮件 id（来自 search_messages 的 messages[].id）。类型由 Thunderbird 决定，" +
+      "本机实测是 number，也有字符串形式；请原样回传，不要自己转成字符串或数字",
+  ),
   max_body_chars: z
     .number()
     .int()

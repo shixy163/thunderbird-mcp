@@ -138,8 +138,9 @@ test("MAX_IDS 就是 100（写进错误消息与描述，不能漂）", () => {
   );
 });
 
-test("validateIds 归一化数字 id（模型常把 id 当数字回传）并拒绝空值", () => {
-  assert.deepEqual(validateIds([1, "2"] as any), ["1", "2"]);
+test("validateIds 保留数字 id 的原类型（模型常把 id 当数字回传，不能 String 化）并拒绝空值", () => {
+  // 真机 TB 159 的 id 就是 number；转成 string 再发回 TB 是没验证过的路径
+  assert.deepEqual(validateIds([1, "2"] as any), [1, "2"]);
   assert.throws(() => validateIds([" "]), (e: any) => e.code === "BAD_REQUEST");
   assert.throws(() => validateIds([null] as any), (e: any) => e.code === "BAD_REQUEST");
 });

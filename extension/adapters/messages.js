@@ -259,19 +259,31 @@ TBM.messages = {
    * 头部信息来自 messages.get()（getFull 只返回 MIME 树，没有 subject/author/date）。
    */
   async getFull({ messageId, options } = {}) {
-    if (typeof messageId !== "string" || messageId.trim() === "") {
-      throw TBM.error("BAD_REQUEST", "缺少 messageId");
-    }
-    const header = await TBM.messages.getHeader(messageId);
+    const id = TBM.messages.assertMessageId(messageId, "messages.getFull");
+    const header = await TBM.messages.getHeader(id);
     let full;
     try {
-      full = await messenger.messages.getFull(messageId, options);
+      full = await messenger.messages.getFull(id, options);
     } catch (e) {
-      if (isNotFound(e)) throw TBM.error("MESSAGE_NOT_FOUND", `邮件不存在: ${messageId}`);
+      if (isNotFound(e)) throw TBM.error("MESSAGE_NOT_FOUND", `邮件不存在: ${id}`);
       // "Error reading message" 等（网络/加密/损坏）保持原样，由 normalizeError 归到 INTERNAL
       throw e;
     }
     return TBM.messages.toFullDto(header, full);
+  },
+
+  /**
+   * 邮件 id 护栏：接受**非空字符串或有限数字**，**原样返回**。
+   *
+   * 为什么不做 string ↔ number 转换：id 的真实类型由 Thunderbird 决定
+   * （TB 159 真机实测 `MessageHeader.id` 是 number，`get_message {id:1}` 必须能直通）。
+   * 把 number 转成 string 再喂给 `messenger.messages.*` 是没验证过的路径，
+   * 很可能得到 `Message not found: 1.`——那是用一个新故障换掉旧故障。
+   */
+  assertMessageId(raw, op) {
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+    throw TBM.error("BAD_REQUEST", `${op}: 缺少或非法的 messageId`);
   },
 
   async getHeader(messageId) {
@@ -388,18 +400,16 @@ TBM.messages = {
    * 别再让缓存背上一个 200MB 的附件。
    */
   async getAttachmentFile({ messageId, partName } = {}) {
-    if (typeof messageId !== "string" || messageId.trim() === "") {
-      throw TBM.error("BAD_REQUEST", "缺少 messageId");
-    }
+    const id = TBM.messages.assertMessageId(messageId, "messages.getAttachmentFile");
     if (typeof partName !== "string" || partName.trim() === "") {
       throw TBM.error("BAD_REQUEST", "缺少 partName");
     }
 
     let file;
     try {
-      file = await messenger.messages.getAttachmentFile(messageId, partName);
+      file = await messenger.messages.getAttachmentFile(id, partName);
     } catch (e) {
-      throw toAttachmentError(e, messageId, partName);
+      throw toAttachmentError(e, id, partName);
     }
     if (!file || typeof file.arrayBuffer !== "function") {
       throw TBM.error("INTERNAL", `附件内容不可读: ${partName}`);
@@ -426,7 +436,8 @@ TBM.messages = {
     }
 
     const chunkSize = TBM.ATTACHMENT_CHUNK_SIZE;
-    cachePut(attachmentKey(messageId, partName), { bytes, chunkSize, size: bytes.length });
+    // 缓存 key 用原始 id（number 也会被拼成 "1|..."，与 attachmentChunk 一致）
+    cachePut(attachmentKey(id, partName), { bytes, chunkSize, size: bytes.length });
     return {
       size: bytes.length,
       chunkSize,
@@ -440,9 +451,7 @@ TBM.messages = {
    * 而 sha256 是宿主自己算的，坏文件不会被校验挡住——必须在源头报错。
    */
   async attachmentChunk({ messageId, partName, index } = {}) {
-    if (typeof messageId !== "string" || messageId === "") {
-      throw TBM.error("BAD_REQUEST", "缺少 messageId");
-    }
+    const id = TBM.messages.assertMessageId(messageId, "attachment.chunk");
     if (typeof partName !== "string" || partName === "") {
       throw TBM.error("BAD_REQUEST", "缺少 partName");
     }
@@ -450,11 +459,11 @@ TBM.messages = {
       throw TBM.error("BAD_REQUEST", `index 非法: ${String(index)}`);
     }
 
-    const hit = cacheTouch(attachmentKey(messageId, partName));
+    const hit = cacheTouch(attachmentKey(id, partName));
     if (!hit) {
       throw TBM.error(
         "BAD_REQUEST",
-        `附件缓存缺失（messageId=${messageId}, partName=${partName}），请重新调用 get_attachment`,
+        `附件缓存缺失（messageId=${id}, partName=${partName}），请重新调用 get_attachment`,
       );
     }
     const start = index * hit.chunkSize;
@@ -498,10 +507,7 @@ TBM.messages = {
     if (!list) {
       throw TBM.error("INTERNAL", "messages.saveMessage 未返回 messages 数组（契约已变）");
     }
-    const messages = list.map((m) => ({
-      id: m && typeof m.id === "string" ? m.id : null,
-      folderPath: m && m.folder && typeof m.folder.path === "string" ? m.folder.path : null,
-    }));
+    const messages = list.map(TBM.messages.savedMessageDto);
     return {
       mode: saved && typeof saved.mode === "string" ? saved.mode : "draft",
       saved: messages.length,
@@ -565,12 +571,10 @@ TBM.messages = {
    * 名字→key 的映射在宿主 set_tags 里做（它已经读过 tags.list）。
    */
   async update({ messageId, newProperties } = {}) {
-    if (typeof messageId !== "string" || messageId.trim() === "") {
-      throw TBM.error("BAD_REQUEST", "缺少 messageId");
-    }
+    const id = TBM.messages.assertMessageId(messageId, "messages.update");
     const props = TBM.messages.assertMessageProperties(newProperties);
     try {
-      await messenger.messages.update(messageId, props);
+      await messenger.messages.update(id, props);
     } catch (e) {
       throw toWriteError("messages.update", e);
     }
@@ -645,7 +649,21 @@ TBM.messages = {
     return {};
   },
 
-  /** 写操作的 id 列表护栏：非空、≤100、全为非空字符串。 */
+  /**
+   * saveMessage 回包的 id 归一化。
+   *
+   * 只到 null 为止：TB 给什么类型就回什么类型（真机为 number），
+   * 宿主据此做「拿到的 id 原样回传即可用」的闭环；这里转字符串会让回传路径失效。
+   */
+  savedMessageDto(m) {
+    const id = m && m.id;
+    return {
+      id: typeof id === "string" || typeof id === "number" ? id : null,
+      folderPath: m && m.folder && typeof m.folder.path === "string" ? m.folder.path : null,
+    };
+  },
+
+  /** 写操作的 id 列表护栏：非空、≤100、每项都是非空字符串或有限数字（原样返回）。 */
   assertIds(messageIds, op) {
     if (!Array.isArray(messageIds) || messageIds.length === 0) {
       throw TBM.error("BAD_REQUEST", `${op}: messageIds 不能为空`);
@@ -654,10 +672,9 @@ TBM.messages = {
       throw TBM.error("BAD_REQUEST", `${op}: messageIds 最多 ${TBM.MAX_WRITE_IDS} 条`);
     }
     for (const id of messageIds) {
-      if (typeof id !== "string" || id === "") {
-        throw TBM.error("BAD_REQUEST", `${op}: messageIds 只能是非空字符串`);
-      }
+      TBM.messages.assertMessageId(id, `${op}.messageIds`);
     }
+    // slice 后**不做任何逐项转换**：number 仍是 number
     return messageIds.slice();
   },
 };

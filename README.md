@@ -46,6 +46,11 @@
 错误码：`THUNDERBIRD_NOT_CONNECTED`、`THUNDERBIRD_TIMEOUT`、`FOLDER_NOT_FOUND`、`MESSAGE_NOT_FOUND`、
 `UNKNOWN_TAG`、`PERMISSION_DENIED`、`ATTACHMENT_TOO_LARGE`、`BAD_REQUEST`、`INTERNAL`。
 
+> **邮件 `id` 的类型**：具体类型由 Thunderbird 决定，不由本桥决定（本机 TB 159 实测是 **number**，
+> 也有账户/版本给字符串）。请把工具返回的 `messages[].id` **原样**传回
+> （`get_message` / `get_attachment` / `mark_read` / `set_tags` / `move_message` / `delete_message`），
+> 不要自行做 `String()` / `Number()` 转换——转过的 id 可能让 Thunderbird 报「邮件不存在」。
+
 ## 安装（三步）
 
 前置：**Node ≥ 24**（推荐；Node 22.6–23.5 需 `--experimental-strip-types`，`package.json` 里的 npm script 已带上该参数），

@@ -7,6 +7,7 @@ import { BridgeError } from "../protocol/errors.ts";
 import { collectAttachment, MAX_ATTACHMENT_BYTES, type RpcLike } from "../util/chunk.ts";
 import { resolveSaveDir } from "../util/paths.ts";
 import { toErrorResult, type ToolResult } from "./read.ts";
+import { asMessageId, messageIdSchema, type MessageId } from "./schemas.ts";
 
 /**
  * `get_attachment`：把邮件附件落盘。
@@ -122,7 +123,7 @@ function writeUnique(dir: string, fileName: string, bytes: Buffer): string {
 }
 
 export type GetAttachmentArgs = {
-  id: string;
+  id: MessageId;
   part_name: string;
   save_dir?: string;
   file_name?: string;
@@ -146,9 +147,10 @@ export async function invokeGetAttachment(
   args: GetAttachmentArgs,
   opts: { allowedRoots?: string[] } = {},
 ): Promise<SavedAttachment> {
-  const id = typeof args?.id === "string" ? args.id.trim() : "";
+  // id 只校验不转换：与 get_message / 写工具同口径，类型由 TB 决定、原样透传
+  const id = asMessageId(args?.id);
   const partName = typeof args?.part_name === "string" ? args.part_name.trim() : "";
-  if (!id) throw new BridgeError("BAD_REQUEST", "缺少邮件 id");
+  if (id === null) throw new BridgeError("BAD_REQUEST", "缺少邮件 id");
   if (!partName) throw new BridgeError("BAD_REQUEST", "缺少 part_name（来自 get_message 的 attachments[].part_name）");
 
   const dir = resolveSaveDir(args.save_dir, opts.allowedRoots);
@@ -187,7 +189,7 @@ export function registerAttachmentTool(
         `返回落盘路径、字节数与 sha256。单附件上限 ${MAX_ATTACHMENT_BYTES / (1024 * 1024)}MB；` +
         `同名文件不会被覆盖（自动追加 -1/-2）。part_name 来自 get_message 的 attachments[]，file_name 建议传 attachments[].name。`,
       inputSchema: {
-        id: z.string().min(1).describe("邮件 id"),
+        id: messageIdSchema.describe("邮件 id（来自 search_messages 的 messages[].id，原样回传即可）"),
         part_name: z.string().min(1).describe("附件 partName，来自 get_message 返回的 attachments[].part_name"),
         save_dir: z
           .string()

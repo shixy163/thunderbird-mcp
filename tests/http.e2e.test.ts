@@ -375,6 +375,98 @@ test("MCP 线路上 search_messages / get_message 的入参与回包契约（模
   assert.equal((fullReq?.args as any).messageId, "m1");
 });
 
+test("MCP 线路：number 形式 id 能搜到、能读出、能回传（真机 TB 159 回归）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  // 真机现象：MessageHeader.id 是 number。这里让假扩展完全按 number 回包，
+  // 再用「用户/模型实际会发的东西」去调——曾在这里收到 -32602 "expected string, received number"。
+  const dec = new FrameDecoder();
+  const seen: Frame[] = [];
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      seen.push(f);
+      if (f.t !== "req") continue;
+      let data: unknown = [];
+      if (f.op === "messages.query") {
+        data = {
+          listId: null,
+          messages: [{ id: 1, subject: "s1", author: "a <a@b.c>", date: "2026-01-01T00:00:00.000Z", folder: { path: "/INBOX" } }],
+        };
+      } else if (f.op === "messages.getFull") {
+        data = { id: 1, subject: "s1", contentType: "text/plain", body: "hi" };
+      } else if (f.op === "messages.update") {
+        data = {};
+      } else if (f.op === "messages.delete") {
+        data = {};
+      }
+      b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data }));
+    }
+  });
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const sid = await handshake(port);
+
+  const search = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "search_messages", arguments: {} } },
+    { sessionId: sid },
+  );
+  assert.equal(search.status, 200);
+  const searchPayload = toolPayload(parseRpc(await search.text()));
+  assert.equal(searchPayload.messages[0].id, 1, "回包 id 必须保持 TB 原生类型（number）");
+  assert.equal(typeof searchPayload.messages[0].id, "number");
+
+  // 关键回归：把刚拿到的 number id 原样传回 get_message
+  const get = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "get_message", arguments: { id: 1 } } },
+    { sessionId: sid },
+  );
+  assert.equal(get.status, 200);
+  const getRpc = parseRpc(await get.text());
+  assert.equal(getRpc.error, undefined, `number id 不应在校验层被拒: ${JSON.stringify(getRpc.error)}`);
+  const getPayload = toolPayload(getRpc);
+  assert.equal(getPayload.ok, true);
+  assert.equal(getPayload.id, 1, "get_message 回包的 id 也要保持 number");
+  const fullReq = seen.find((f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op === "messages.getFull");
+  assert.equal(typeof (fullReq?.args as any).messageId, "number", "发给扩展的 messageId 不能被 String() 化");
+  assert.equal((fullReq?.args as any).messageId, 1);
+
+  // 写工具同理：ids 里的 number 不能被拒，也不能被转成字符串
+  const markRead = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "mark_read", arguments: { ids: [1], read: true } } },
+    { sessionId: sid },
+  );
+  const markRpc = parseRpc(await markRead.text());
+  assert.equal(markRpc.error, undefined, `ids 里的 number 不应被拒: ${JSON.stringify(markRpc.error)}`);
+  assert.equal(toolPayload(markRpc).ok, true);
+  const updateReq = seen.find((f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op === "messages.update");
+  assert.equal((updateReq?.args as any).messageId, 1);
+  assert.equal(typeof (updateReq?.args as any).messageId, "number");
+
+  const del = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "delete_message", arguments: { ids: [1] } } },
+    { sessionId: sid },
+  );
+  const delRpc = parseRpc(await del.text());
+  assert.equal(delRpc.error, undefined);
+  assert.equal(toolPayload(delRpc).ok, true);
+  const deleteReq = seen.find((f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op === "messages.delete");
+  assert.deepEqual((deleteReq?.args as any).messageIds, [1]);
+
+  // string 形式 id 同样不能坏（老账户/其它版本可能是字符串）
+  const getString = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 25, method: "tools/call", params: { name: "get_message", arguments: { id: "1" } } },
+    { sessionId: sid },
+  );
+  assert.equal(toolPayload(parseRpc(await getString.text())).ok, true);
+});
+
 test("扩展未连接时 tools/call 返回业务错误而不是崩溃", async (t) => {
   const b = bootBridge();
   t.after(() => stopBridge(b));

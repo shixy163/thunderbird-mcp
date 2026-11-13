@@ -42,7 +42,8 @@ export type CollectedAttachment = { bytes: Buffer; sha256: string };
  */
 export async function collectAttachment(
   rpc: RpcLike,
-  ids: { messageId: string; partName: string },
+  // id 的 string/number 类型由数据源（Thunderbird）决定，本模块只透传，不做类型转换
+  ids: { messageId: string | number; partName: string },
 ): Promise<CollectedAttachment> {
   const meta = await rpc.request<ChunkMeta>("messages.getAttachmentFile", ids, META_TIMEOUT_MS);
 

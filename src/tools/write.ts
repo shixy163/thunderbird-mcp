@@ -2,12 +2,14 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RpcClient } from "../protocol/rpc.ts";
 import { BridgeError } from "../protocol/errors.ts";
 import {
+  asMessageId,
   createDraftSchema,
   deleteMessageSchema,
   markReadSchema,
   MAX_IDS,
   moveMessageSchema,
   setTagsSchema,
+  type MessageId,
 } from "./schemas.ts";
 import { toErrorResult, type ToolResult } from "./read.ts";
 
@@ -51,11 +53,13 @@ export type DraftInput = {
 };
 
 /**
- * id 列表校验：非空、≤ MAX_IDS、每项归一化成非空字符串。
+ * id 列表校验：非空、≤ MAX_IDS、每项必须是可用的邮件 id。
  *
- * 刻意接受 number：模型经常把 id 当数字回传（`"ids": [12]`），直接拒会让它以为邮件没了。
+ * 刻意接受 number 且**不归一化成字符串**：真机 TB 159 回的 id 就是 number，
+ * 转成 string 再发回 TB 是没验证过的路径（可能 Message not found），
+ * 等于用一个新故障换掉旧的「类型不匹配」。拿到的 id 原样透传。
  */
-export function validateIds(ids: unknown): string[] {
+export function validateIds(ids: unknown): MessageId[] {
   if (!Array.isArray(ids)) {
     throw new BridgeError("BAD_REQUEST", "ids 必须是数组");
   }
@@ -65,10 +69,10 @@ export function validateIds(ids: unknown): string[] {
   if (ids.length > MAX_IDS) {
     throw new BridgeError("BAD_REQUEST", `ids 最多 ${MAX_IDS} 条（收到 ${ids.length} 条），请拆成多次调用`);
   }
-  const out: string[] = [];
+  const out: MessageId[] = [];
   for (const raw of ids) {
-    const id = typeof raw === "string" ? raw.trim() : typeof raw === "number" ? String(raw) : "";
-    if (!id) throw new BridgeError("BAD_REQUEST", "ids 里不能有空值或非字符串/非数字");
+    const id = asMessageId(raw);
+    if (id === null) throw new BridgeError("BAD_REQUEST", "ids 里不能有空值或非字符串/非数字");
     out.push(id);
   }
   return out;
@@ -198,7 +202,7 @@ export function toTagKeys(tags: string[], known: Array<{ key?: unknown; tag?: un
  * 本桥不提供「不可恢复」的能力，所以连这个键都不出现在请求体里——
  * 加一个 `options: {}` 就等于给以后的人留了塞开关的位置。
  */
-export function buildDeleteArgs(ids: unknown): { messageIds: string[] } {
+export function buildDeleteArgs(ids: unknown): { messageIds: MessageId[] } {
   return { messageIds: validateIds(ids) };
 }
 
@@ -226,7 +230,8 @@ export function shapeSavedDraft(raw: unknown) {
   const messages = list.map((m) => {
     const msg = (m ?? {}) as Record<string, any>;
     return {
-      id: typeof msg.id === "string" ? msg.id : null,
+      // 原样保留 TB 给的 id 类型（真机为 number）：「拿到就原样回传」的闭环靠这里
+      id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
       folder_path: pickDraftFolderPath(msg),
     };
   });
@@ -255,7 +260,7 @@ export function shapeSavedDraft(raw: unknown) {
   return out;
 }
 
-export type UpdateFailure = { id: string; code: string; message: string };
+export type UpdateFailure = { id: MessageId; code: string; message: string };
 
 /**
  * 逐封 update（TB 的 update 只有单封接口）。
@@ -267,11 +272,11 @@ export type UpdateFailure = { id: string; code: string; message: string };
  */
 export async function updateEach(
   rpc: Pick<RpcClient, "request">,
-  ids: string[],
+  ids: MessageId[],
   newProperties: Record<string, unknown>,
   timeoutMs: number = UPDATE_TIMEOUT_MS,
-): Promise<{ updated: string[]; failed: UpdateFailure[]; firstError: BridgeError | null }> {
-  const updated: string[] = [];
+): Promise<{ updated: MessageId[]; failed: UpdateFailure[]; firstError: BridgeError | null }> {
+  const updated: MessageId[] = [];
   const failed: UpdateFailure[] = [];
   let firstError: BridgeError | null = null;
 

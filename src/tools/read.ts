@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RpcClient } from "../protocol/rpc.ts";
 import { BridgeError } from "../protocol/errors.ts";
 import { htmlToText } from "../util/text.ts";
-import { getMessageSchema, listFoldersSchema, searchMessagesSchema } from "./schemas.ts";
+import { asMessageId, getMessageSchema, listFoldersSchema, searchMessagesSchema, type MessageId } from "./schemas.ts";
 
 /**
  * 读能力工具层：`list_folders` / `search_messages` / `get_message`。
@@ -46,7 +46,8 @@ export type SearchInput = {
 };
 
 export type MessageSummary = {
-  id?: string;
+  /** 类型由 Thunderbird 决定（真机 TB 159 为 number）；不转字符串，保证可原样回传。 */
+  id?: MessageId;
   subject?: string;
   author?: string;
   date?: string;
@@ -280,10 +281,11 @@ async function abortSearchList(
 /** 读单封邮件：正文已转纯文本，附件只给元信息（内容留给附件工具）。 */
 export async function invokeGetMessage(
   rpc: Pick<RpcClient, "request">,
-  input: { id: string; max_body_chars?: number },
+  input: { id: MessageId; max_body_chars?: number },
 ) {
-  const id = String(input?.id ?? "").trim();
-  if (!id) throw new BridgeError("BAD_REQUEST", "缺少邮件 id");
+  // 只校验、不转换：id 的类型由 TB 决定（真机实测为 number），String() 化会走 TB 没验证过的路径
+  const id = asMessageId(input?.id);
+  if (id === null) throw new BridgeError("BAD_REQUEST", "缺少邮件 id");
   const msg = await rpc.request<unknown>(
     "messages.getFull",
     { messageId: id },
