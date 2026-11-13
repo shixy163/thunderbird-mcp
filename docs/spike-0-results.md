@@ -8,13 +8,16 @@
 
 | 判定 | 含义 | 结果 | 依据 |
 | --- | --- | --- | --- |
-| **S1** | 未签名扩展能否重启后常驻 | `PENDING` | 需人工在 TB 内装 xpi + 重启（§4） |
-| **S2** | native messaging 管道是否可用 | `PENDING` | 需人工在 TB 内加载临时扩展（§3）；宿主侧编解码已独立验证 OK（§2） |
-| **S3** | host path 是否接受 `.cmd` | `PENDING` | 需人工由 TB 实际拉起（§3）；OS 层 `.cmd` 垫片已独立验证可拉起且帧通（§2.2） |
+| **S1** | 未签名扩展能否重启后常驻 | **`YES`** | §8：侧载写入 profile `extensions/` → TB 重启后仍注册（`extensions.json` 时间戳随启动重写），`signedState=-1` 但 `appDisabled:false` ⇒ 未签名合法 |
+| **S2** | native messaging 管道是否可用 | **`YES`** | §8：TB 实际拉起宿主，日志出现 `recv {"t":"hello"}` 与 `recv {"t":"pong",...}` |
+| **S3** | host path 是否接受 `.cmd` | **`YES`** | §8：`argv=D:\Program Files\nodejs\node.exe ...\ping-host.js` —— 说明 TB 通过 `run-host.cmd` 垫片成功拉起 |
 | **S3_SEA** | SEA exe 备选路径是否可行 | **`OK`** | §2.3：blob 生成 + postject 注入 + 独立运行 + 帧协议往返全部通过 |
+| **附加** | 扩展是否被默认禁用 | **`YES（需一次手动启用）`** | §8.2：`foreignInstall:true` + `userDisabled:true`（`extensions.autoDisableScopes` 默认行为），用户点一次「启用」后 `active:true` |
 
-> 三条主判定的最终值等人工步骤完成后回填本表；下方「自动验证」部分均已留下真实输出。
-> 关键结论：**即使 S3=NO，Task 9 的 SEA 退路已经实测可用，不再是不确定风险（R7 可关闭）。**
+> 关键结论：**四条主判定全部通过**，方案可行，无需降级到「常驻服务 + WS 客户端」架构。
+> SEA 退路也已实测可用（R7 关闭），但既然 `.cmd` 形式被接受，Task 9 可优先发 `.cmd`，SEA 作为备选。
+> **新发现（必须回写 spec/计划）**：未签名不拦，但**侧载扩展默认 `userDisabled:true`**，安装器必须处理 `extensions.autoDisableScopes`，否则用户会遇到「装了但没生效」的假成功。
+> **about:debugging 在本机不可用**（用户实测无「临时载入附加组件」面板）；若 `xpinstall.enabled` 未被改，则原因是该版本 UI 差异。临时扩展本身不跨重启，对 S1 无价值，故改用侧载验证。
 
 ## 1. 已落地文件
 
@@ -237,7 +240,52 @@ host exit code: 0
 4. **SEA 签名副作用**：postject 注入后签名失效（本机无 signtool 可先移除）。exe 可运行，但生产分发要考虑 SmartScreen/AV 影响。
 5. **`.cmd` 被 TB 拉起时的工作目录/环境未知**：`run-host.cmd` 用 `%APPDATA%` 绝对定位脚本，不依赖 cwd，风险已规避；但 TB 是否透传环境变量未测。
 
-## 7. 清理（Step 8）
+## 7. 实测证据（2026-11-13，S1/S2/S3 判定）
+
+环境：Thunderbird 159.0 活动 profile `wfnffuru.default-release-1`。
+
+### 7.1 采用的装载方式：侧载（sideload）
+
+`about:debugging#/runtime/this-firefox` 在用户环境中**没有**「临时载入附加组件」面板（`xpinstall.enabled` 未被改、无企业策略），故改用侧载：
+
+```
+<profile>\extensions\tbmail-mcp@local\{manifest.json, background.js}
+```
+
+脚本：`node spike/install-side-load.mjs`（TB 运行中也可写入，重启生效）。
+
+### 7.2 重启后的注册状态（`extensions.json`）
+
+```json
+{ "id": "tbmail-mcp@local", "manifestVersion": 2, "signedState": -1,
+  "appDisabled": false, "foreignInstall": true, "userDisabled": true, "active": false, "seen": false }
+```
+
+⇒ **签名不拦**（`signedState=-1` 但 `appDisabled=false`，与 `AppConstants.MOZ_REQUIRE_SIGNING: false` 一致）；
+⇒ **MV2 被接受**；
+⇒ **侧载默认被禁用**（`foreignInstall:true` + `userDisabled:true`）。
+
+用户在「附加组件和主题」点一次「启用」后：`{ active:true, userDisabled:false, seen:true }`。
+
+### 7.3 native messaging 实际拉起（`spike-host.log`）
+
+```
+2026-11-13T00:59:23.354Z host started pid=73268 argv=D:\Program Files\nodejs\node.exe C:\Users\shixy\AppData\Roaming\tbmail-mcp\ping-host.js
+2026-11-13T00:59:23.355Z recv {"t":"hello","version":"0.0.1"}
+2026-11-13T00:59:23.358Z recv {"t":"pong","echo":"hello-ok","version":"0.0.1"}
+2026-11-13T00:59:28.366Z no handshake in 5s, exit
+```
+
+⇒ S2=YES（管道通）、S3=YES（TB 接受 `run-host.cmd` 作 host path，由 cmd 展开为 node 进程）。
+末尾 `no handshake in 5s, exit` 是 spike 宿主自身的 5 秒存活限制，非故障。
+
+### 7.4 对产品实现的强制要求（新增）
+
+1. 安装器（Task 9）必须写入 `extensions.autoDisableScopes=0`（或在安装后检测 `userDisabled` 并提示启用），否则侧载/外来安装会静默失效。
+2. 判定 S1 的正确方式不是 `about:debugging`，而是看 `extensions.json` 的 `active/userDisabled/appDisabled` 与宿主日志。
+3. `xpinstall.signatures.required` **无需修改**（该构建默认不强制签名），计划 §4 的「先关签名」步骤可删。
+
+## 8. 清理（Step 8）
 
 人工步骤做完后：
 

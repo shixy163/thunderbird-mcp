@@ -65,7 +65,14 @@ tests/negative.test.ts      缺 token/未知 op/../ 穿越/发信工具不存在
 
 ---
 
-### Task 0: 风险闸门（spike）——未通过不得继续
+### Task 0: 风险闸门（spike）——✅ 已通过（2026-11-13 实测）
+
+> **实测结论（`docs/spike-0-results.md` §0）**：S1=YES / S2=YES / S3=YES（TB 接受 `.cmd` 作 host path）/ S3_SEA=OK。
+> **三条对后续任务的强制修正**（原计划文字与之冲突时以下面为准）：
+> 1. **无需修改 `xpinstall.signatures.required`**：TB 159 的 `AppConstants.MOZ_REQUIRE_SIGNING=false`，该 pref 默认即 `false`，未签名扩展合法（`signedState=-1` 且 `appDisabled:false`）。
+> 2. **`about:debugging` 临时加载不可用**（用户环境无该面板），改用**侧载**：把扩展目录放到 `<profile>/extensions/tbmail-mcp@local/`，TB 重启后注册。
+> 3. **侧载会被自动禁用**（`foreignInstall:true` + `userDisabled:true`）：安装器必须写 `extensions.autoDisableScopes=0`，或安装后检测 `userDisabled` 并显式启用。这是产品级必须处理的坑，否则「装了但没生效」。
+> 4. `.cmd` 垫片可用，SEA exe 作为备选保留；Task 9 优先发 `.cmd` + `ping-host.js` 等价的桥 bundle。
 
 **Files:**
 - Create: `docs/spike-0-results.md`
@@ -215,7 +222,10 @@ console.log("installed:", key);
 
 Expected（S2/S3 判据）: 日志出现 `{"t":"hello"}`，且扩展侧收到 `ping` —— 说明 native messaging 通、`.cmd` 可当 host path。
 
-- [ ] **Step 5: 验证未签名扩展能否常驻（S1）**
+- [x] **Step 5: 验证未签名扩展能否常驻（S1）——已完成，见 `docs/spike-0-results.md` §7**
+  实测方式：侧载（`node spike/install-side-load.mjs`）→ 重启 TB → 在附加组件页点一次「启用」→ 查 `extensions.json` 的 `active/userDisabled/appDisabled` 与 `spike-host.log`。
+  结果：`signedState=-1, appDisabled=false`（签名不拦）、`foreignInstall:true, userDisabled:true`（侧载需手动启用一次）、启用后 `active:true` 且 TB 自动拉起宿主。**原「改 `xpinstall.signatures.required`」步骤作废，不要执行。**
+  以下为原始步骤记录，仅作历史参考：
 
 1. TB → 设置 → 高级 → 配置编辑器 → `xpinstall.signatures.required` 设为 `false`
 2. 把 `spike/extension` 打包为 xpi（zip 内容在根）：
@@ -2459,6 +2469,24 @@ Expected: 进程启动后因 stdin EOF 立即退出（exit 0），且 `~/.tbmail
 
 - [ ] **Step 6: 提交**
 
+**必须并入 install.mjs（spike 实测要求）**：
+
+```js
+// 侧载会被 TB 默认禁用（foreignInstall → userDisabled），必须显式放开自动禁用范围
+// 注意：prefs.js 只能在 TB 完全退出时安全改写；install.mjs 应在写入前检测 TB 是否在跑并提示
+const PREFS = path.join(profileDir, "prefs.js");
+const ensurePref = (line) => {
+  const cur = fs.existsSync(PREFS) ? fs.readFileSync(PREFS, "utf8") : "";
+  if (cur.includes(line.split(",")[0])) return false;
+  fs.appendFileSync(PREFS, `user_pref(${line});
+`);
+  return true;
+};
+ensurePref('"extensions.autoDisableScopes", 0');
+```
+
+并把 `xpinstall.signatures.required` **从安装步骤里删掉**（TB 159 默认不强制签名，实测 `signedState=-1` 可正常启用）。
+
 ```bash
 git add scripts docs README.md package.json
 git commit -m "feat(installer): 安装/卸载/体检/打包与文档"
@@ -2514,7 +2542,7 @@ git commit -m "docs: 验收记录"
 | §6 十个工具与错误契约 | Task 4（list_folders）、6、7（附件）、8 |
 | §7 帧协议/分块/超时 | Task 1、2、7 |
 | §8 安全（token/路径/日志） | Task 3、9（check.mjs） |
-| §9 R1 签名风险、R7 exe 形态 | Task 0 Step 5、Step 6 |
+| §9 R1 签名风险、R7 exe 形态 | Task 0（已实测：R1 关闭、R7 关闭；新增 autoDisableScopes 要求） |
 | §11 步骤 0–5 | Task 0–9 |
 | §12 验收 | Task 10 |
 
