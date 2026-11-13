@@ -1,14 +1,16 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
 import type { RpcClient } from "../protocol/rpc.ts";
-import { BridgeError } from "../protocol/errors.ts";
+import { registerAllTools } from "../tools/index.ts";
 
 const INSTRUCTIONS =
   "操作本机 Thunderbird 邮件。写操作仅建草稿/移动/标记/删除（进回收站），不支持发信。";
 
 /**
- * Task 4 只注册 `list_folders`；其余工具在 Task 6 的 `src/tools/**` 里加。
- * 失败一律转成结构化 JSON（ok:false + 错误码），让模型能据 code/retryable 决策。
+ * 工具一律在 `src/tools/**` 里注册，本文件只负责装配 McpServer。
+ * 失败一律转成结构化 JSON（ok:false + 错误码），由工具层统一处理。
+ *
+ * 注意：`registerAllTools` 必须在这里（工厂内）调用——每个 MCP 会话一个实例，
+ * 放到模块顶层会让所有会话共享同一份注册结果。
  */
 export function createBridgeServer(deps: { rpc: RpcClient }): McpServer {
   const mcp = new McpServer(
@@ -16,43 +18,6 @@ export function createBridgeServer(deps: { rpc: RpcClient }): McpServer {
     { instructions: INSTRUCTIONS },
   );
 
-  mcp.registerTool(
-    "list_folders",
-    {
-      title: "列出邮箱账户与文件夹",
-      description: "返回 Thunderbird 中所有账户及其文件夹树（含未读数与总数）。",
-      inputSchema: {
-        account: z.string().optional().describe("账户 id 或名称；省略则返回全部"),
-      },
-    },
-    async ({ account }) => {
-      try {
-        const data = await deps.rpc.request("accounts.list", { includeSubFolders: true, account });
-        return { content: [{ type: "text", text: JSON.stringify({ ok: true, accounts: data }) }] };
-      } catch (e) {
-        const err = toBridgeError(e);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: false,
-                code: err.code,
-                message: err.message,
-                retryable: err.retryable,
-              }),
-            },
-          ],
-          isError: true,
-        };
-      }
-    },
-  );
-
+  registerAllTools(mcp, deps.rpc);
   return mcp;
-}
-
-function toBridgeError(e: unknown): BridgeError {
-  if (e instanceof BridgeError) return e;
-  return new BridgeError("INTERNAL", e instanceof Error ? e.message : String(e));
 }

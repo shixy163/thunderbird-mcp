@@ -228,7 +228,7 @@ async function pollHealthz(port: number, pred: (v: any) => boolean): Promise<any
   throw new Error("healthz 状态未在预期时间内收敛");
 }
 
-test("模拟扩展回包：tools/list 只有 list_folders，tools/call 走通 RPC", async (t) => {
+test("模拟扩展回包：tools/list 暴露三个读工具，tools/call 走通 RPC", async (t) => {
   const b = bootBridge();
   t.after(() => stopBridge(b));
   const port = await b.port;
@@ -253,6 +253,8 @@ test("模拟扩展回包：tools/list 只有 list_folders，tools/call 走通 RP
   const listRpc = parseRpc(await list.text());
   const names = (listRpc.result?.tools ?? []).map((x: any) => x.name);
   assert.ok(names.includes("list_folders"), `tools/list 应包含 list_folders，实际: ${names}`);
+  assert.ok(names.includes("search_messages"), `tools/list 应包含 search_messages，实际: ${names}`);
+  assert.ok(names.includes("get_message"), `tools/list 应包含 get_message，实际: ${names}`);
   assert.ok(!names.includes("send_message"), "本阶段不得出现 send_message");
 
   const call = await mcpPost(
@@ -270,6 +272,107 @@ test("模拟扩展回包：tools/list 只有 list_folders，tools/call 走通 RP
   const reqs = seen.filter((f): f is Extract<Frame, { t: "req" }> => f.t === "req");
   assert.ok(reqs.length > 0, "扩展侧应收到 req 帧");
   assert.equal(reqs[0].op, "accounts.list", `应走 accounts.list，实际 ${reqs[0].op}`);
+});
+
+test("MCP 线路上 search_messages / get_message 的入参与回包契约（模拟扩展按 op 回包）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const dec = new FrameDecoder();
+  const seen: Frame[] = [];
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      seen.push(f);
+      if (f.t !== "req") continue;
+      let data: unknown = null;
+      if (f.op === "messages.query") {
+        data = {
+          listId: null,
+          messages: [
+            {
+              id: "m1",
+              subject: "发票 2026-01",
+              author: "财务部 <fin@example.com>",
+              date: "2026-01-02T03:04:05.000Z",
+              read: false,
+              flagged: true,
+              tags: ["important"],
+              size: 2048,
+              folder: { path: "/INBOX" },
+            },
+          ],
+        };
+      } else if (f.op === "messages.getFull") {
+        data = {
+          id: "m1",
+          subject: "发票 2026-01",
+          author: "财务部 <fin@example.com>",
+          recipients: ["me@example.com"],
+          ccList: [],
+          date: "2026-01-02T03:04:05.000Z",
+          contentType: "text/html",
+          body: "<p>报销单见附件。</p><p>金额 &yen;1,00</p>",
+          attachments: [{ name: "发票.pdf", size: 4096, contentType: "application/pdf", partName: "2" }],
+        };
+      } else if (f.op === "messages.tags.list") {
+        data = [{ key: "important", tag: "重要", color: "#FF0000" }];
+      } else {
+        data = [];
+      }
+      b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data }));
+    }
+  });
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const sid = await handshake(port);
+
+  const search = await mcpPost(
+    port,
+    {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "search_messages", arguments: { subject: "发票", tags: ["重要"], limit: 5 } },
+    },
+    { sessionId: sid },
+  );
+  assert.equal(search.status, 200);
+  const searchPayload = toolPayload(parseRpc(await search.text()));
+  assert.equal(searchPayload.ok, true);
+  assert.equal(searchPayload.total_exact, true);
+  assert.equal(searchPayload.has_more, false);
+  assert.equal(searchPayload.messages[0].id, "m1");
+  assert.equal(searchPayload.messages[0].folder_path, "/INBOX");
+
+  const queryReq = seen.find((f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op === "messages.query");
+  assert.ok(queryReq, "扩展侧应收到 messages.query");
+  const q = queryReq.args as any;
+  assert.equal(q.queryInfo.subject, "发票");
+  assert.equal(q.queryInfo.messagesPerPage, 5);
+  assert.deepEqual(q.queryInfo.tags, { tags: { important: true }, mode: "all" }, "标签必须换成 key");
+  assert.equal("returnMessageListId" in q.queryInfo, false);
+
+  const get = await mcpPost(
+    port,
+    {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "get_message", arguments: { id: "m1", max_body_chars: 1000 } },
+    },
+    { sessionId: sid },
+  );
+  assert.equal(get.status, 200);
+  const getPayload = toolPayload(parseRpc(await get.text()));
+  assert.equal(getPayload.ok, true);
+  assert.equal(getPayload.body_text, "报销单见附件。\n\n金额 ¥1,00", "HTML 必须转纯文本");
+  assert.deepEqual(getPayload.attachments, [
+    { name: "发票.pdf", size: 4096, content_type: "application/pdf", part_name: "2" },
+  ]);
+
+  const fullReq = seen.find((f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op === "messages.getFull");
+  assert.equal((fullReq?.args as any).messageId, "m1");
 });
 
 test("扩展未连接时 tools/call 返回业务错误而不是崩溃", async (t) => {
