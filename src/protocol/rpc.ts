@@ -37,6 +37,11 @@ export class RpcClient {
     return this.#connected;
   }
 
+  /** 只读：当前挂起中的请求数（用于测试与诊断，不参与业务逻辑）。 */
+  get pendingCount(): number {
+    return this.#pending.size;
+  }
+
   setConnected(v: boolean): void {
     this.#connected = v;
     if (!v) this.closeAll(new BridgeError("THUNDERBIRD_NOT_CONNECTED", "Thunderbird 未连接"));
@@ -52,6 +57,7 @@ export class RpcClient {
     const id = `u-${++seq}`;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
+        // timer 已 fired，无需再 clearTimeout；只需移除挂起项
         this.#pending.delete(id);
         reject(new BridgeError("THUNDERBIRD_TIMEOUT", `op 超时(${timeoutMs}ms): ${op}`));
       }, timeoutMs);

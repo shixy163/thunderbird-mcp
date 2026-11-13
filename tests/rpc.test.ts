@@ -20,10 +20,12 @@ test("request 发出 req 帧，回包解析为 data", async () => {
   assert.deepEqual(await p, { n: 1 });
 });
 
-test("未连接时立即抛 THUNDERBIRD_NOT_CONNECTED", async () => {
-  const { rpc } = harness();
+test("未连接时立即抛 THUNDERBIRD_NOT_CONNECTED 且不发帧", async () => {
+  const { rpc, sent } = harness();
   rpc.setConnected(false);
   await assert.rejects(() => rpc.request("messages.query", {}), (e: any) => e.code === "THUNDERBIRD_NOT_CONNECTED");
+  // 连接检查必须先于发送：若实现先发帧再检查，sent.length 会变成 1
+  assert.equal(sent.length, 0);
 });
 
 test("白名单外的 op 抛 BAD_REQUEST 且不发送", async () => {
@@ -35,6 +37,20 @@ test("白名单外的 op 抛 BAD_REQUEST 且不发送", async () => {
 test("超时抛 THUNDERBIRD_TIMEOUT 并清空挂起表", async () => {
   const { rpc } = harness();
   await assert.rejects(() => rpc.request("messages.query", {}, 10), (e: any) => e.code === "THUNDERBIRD_TIMEOUT" && e.retryable === true);
+  // 挂起表必须已清空：若超时回调漏掉 #pending.delete，这里会是 1
+  assert.equal(rpc.pendingCount, 0);
+});
+
+test("扩展返回未知 code 降级为 INTERNAL", async () => {
+  const { rpc, sent } = harness();
+  const p = rpc.request("messages.query", {});
+  rpc.feed({ t: "res", id: sent[0].id, ok: false, code: "WAT_UNKNOWN", message: "x" });
+  const err: any = await p.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof BridgeError, "应当以 BridgeError reject");
+  assert.equal(err.code, "INTERNAL"); // 非白名单外的码不得透传（错误值会是 "WAT_UNKNOWN"）
 });
 
 test("扩展返回的失败码透传", async () => {
