@@ -1,0 +1,372 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { encodeFrame, FrameDecoder, type Frame } from "../src/protocol/frames.ts";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+
+/** 与 token.ts 的 TOKEN_PATTERN 一致：32 字节 base64url。 */
+const TOKEN = crypto.randomBytes(32).toString("base64url");
+const AUTH = `Bearer ${TOKEN}`;
+
+type Bridge = {
+  child: ChildProcessWithoutNullStreams;
+  dir: string;
+  tokenFile: string;
+  portFile: string;
+  logFile: string;
+  port: Promise<number>;
+};
+
+const liveChildren = new Set<ChildProcessWithoutNullStreams>();
+
+/** 拉起真进程：port 0 让内核分配，真实端口由进程写进 port-file。 */
+function bootBridge(opts: { tokenFileContent?: string | null; env?: Record<string, string> } = {}): Bridge {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tbmail-e2e-"));
+  const tokenFile = path.join(dir, "token");
+  const portFile = path.join(dir, "port");
+  const logFile = path.join(dir, "b.log");
+
+  const content = opts.tokenFileContent === undefined ? AUTH : opts.tokenFileContent;
+  if (content !== null) fs.writeFileSync(tokenFile, content);
+
+  const child = spawn(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "src/bridge/main.ts",
+      "--port",
+      "0",
+      "--port-file",
+      portFile,
+      "--token-file",
+      tokenFile,
+      "--log-file",
+      logFile,
+    ],
+    { cwd: ROOT, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...opts.env } },
+  );
+  liveChildren.add(child);
+  child.once("exit", () => liveChildren.delete(child));
+  // 宿主崩溃后再往 stdin 写会发 EPIPE；没有监听器会把测试进程一起带走。
+  child.stdin.on("error", () => {});
+
+  const bridge: Bridge = { child, dir, tokenFile, portFile, logFile, port: waitPort(portFile, child) };
+  let stderr = "";
+  child.stderr.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
+  bridge.port = waitPort(portFile, child).catch((e: Error) => {
+    throw new Error(`${e.message}\n宿主 stderr:\n${stderr || "(空)"}`);
+  });
+  return bridge;
+}
+
+async function waitPort(portFile: string, child: ChildProcessWithoutNullStreams): Promise<number> {
+  for (let i = 0; i < 200; i++) {
+    if (child.exitCode !== null) throw new Error(`bridge 提前退出，code=${child.exitCode}`);
+    if (fs.existsSync(portFile)) {
+      const raw = fs.readFileSync(portFile, "utf8").trim();
+      if (raw) return Number(raw);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("bridge 未在 5s 内写出 port 文件");
+}
+
+/** 干净停进程：先关 stdin（优雅路径），超时才 SIGKILL。不留僵尸、不留临时目录。 */
+async function stopBridge(b: Bridge): Promise<void> {
+  const { child, dir } = b;
+  if (child.exitCode === null && child.signalCode === null) {
+    child.stdin.end();
+    await waitExit(child, 3000).catch(() => {
+      child.kill();
+      return waitExit(child, 3000);
+    });
+  }
+  liveChildren.delete(child);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function waitExit(child: ChildProcessWithoutNullStreams, ms: number): Promise<number | null> {
+  if (child.exitCode !== null) return Promise.resolve(child.exitCode);
+  return new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`进程 ${ms}ms 内未退出`)), ms);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+}
+
+/** SSE（默认）与 JSON 两种响应都要能解析出 JSON-RPC 结果。 */
+function parseRpc(text: string): Record<string, any> {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("空响应体");
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return JSON.parse(trimmed);
+
+  const messages: Record<string, any>[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (payload) messages.push(JSON.parse(payload));
+  }
+  const withId = messages.find((m) => m.id !== undefined && m.id !== null);
+  if (!withId) throw new Error(`响应中没有 JSON-RPC 结果: ${trimmed.slice(0, 300)}`);
+  return withId;
+}
+
+/** 工具返回的是「文本里套 JSON」，必须解析到内层才能断言业务字段。 */
+function toolPayload(rpc: Record<string, any>): Record<string, any> {
+  const content = rpc.result?.content;
+  assert.ok(Array.isArray(content) && content.length > 0, `响应缺少 content: ${JSON.stringify(rpc)}`);
+  assert.equal(content[0].type, "text");
+  return JSON.parse(content[0].text);
+}
+
+function mcpPost(
+  port: number,
+  body: unknown,
+  opts: { sessionId?: string; auth?: string | null } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  if (opts.auth !== null) headers.authorization = opts.auth ?? AUTH;
+  if (opts.sessionId) headers["mcp-session-id"] = opts.sessionId;
+
+  return fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+const INIT = {
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "tbmail-e2e", version: "1.0.0" },
+  },
+};
+
+async function handshake(port: number): Promise<string> {
+  const init = await mcpPost(port, INIT);
+  assert.equal(init.status, 200, "initialize 应返回 200");
+  const sid = init.headers.get("mcp-session-id");
+  assert.ok(sid, "应返回 mcp-session-id");
+  await init.text();
+
+  const notified = await mcpPost(port, { jsonrpc: "2.0", method: "notifications/initialized" }, { sessionId: sid });
+  assert.equal(notified.status, 202, "notifications/initialized 应返回 202");
+  await notified.text();
+  return sid;
+}
+
+test("鉴权门禁：无 token / 错 token 返回 401，且不泄漏细节", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const noAuth = await mcpPost(port, INIT, { auth: null });
+  assert.equal(noAuth.status, 401);
+  const noAuthBody = await noAuth.text();
+  assert.doesNotMatch(noAuthBody, /token/i, "401 响应体不得回显 token 相关细节");
+  assert.ok(noAuthBody.length < 200, "401 响应体应保持极简");
+
+  const wrongAuth = await mcpPost(port, INIT, { auth: "Bearer definitely-not-the-token" });
+  assert.equal(wrongAuth.status, 401);
+  await wrongAuth.text();
+
+  const ok = await mcpPost(port, INIT);
+  assert.equal(ok.status, 200);
+  assert.ok(ok.headers.get("mcp-session-id"), "应返回 mcp-session-id（头名大小写不敏感）");
+  await ok.text();
+
+  // 日志里绝不能出现 token 明文
+  const log = fs.readFileSync(b.logFile, "utf8");
+  assert.ok(log.length > 0, "应写出日志");
+  assert.doesNotMatch(log, new RegExp(TOKEN), "日志不得包含 token");
+});
+
+test("/healthz 只暴露 ok 与 connected 布尔，不带邮件内容", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(Object.keys(body).sort(), ["connected", "ok"]);
+  assert.equal(body.ok, true);
+  assert.equal(body.connected, false, "扩展未 hello 时应为 false");
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const connected = await pollHealthz(port, (v) => v.connected === true);
+  assert.equal(connected.ok, true);
+  assert.equal(connected.connected, true, "扩展 hello 后应为 true");
+});
+
+async function pollHealthz(port: number, pred: (v: any) => boolean): Promise<any> {
+  for (let i = 0; i < 100; i++) {
+    const body = await (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
+    if (pred(body)) return body;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("healthz 状态未在预期时间内收敛");
+}
+
+test("模拟扩展回包：tools/list 只有 list_folders，tools/call 走通 RPC", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  // 假扩展：记录宿主发来的 req，并按 id 回固定 res
+  const dec = new FrameDecoder();
+  const seen: Frame[] = [];
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      seen.push(f);
+      if (f.t === "req") {
+        b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data: [{ id: "acc1", name: "测试账户", folders: [] }] }));
+      }
+    }
+  });
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const sid = await handshake(port);
+
+  const list = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid });
+  assert.equal(list.status, 200);
+  const listRpc = parseRpc(await list.text());
+  const names = (listRpc.result?.tools ?? []).map((x: any) => x.name);
+  assert.ok(names.includes("list_folders"), `tools/list 应包含 list_folders，实际: ${names}`);
+  assert.ok(!names.includes("send_message"), "本阶段不得出现 send_message");
+
+  const call = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_folders", arguments: {} } },
+    { sessionId: sid },
+  );
+  assert.equal(call.status, 200);
+  const callRpc = parseRpc(await call.text());
+  assert.notEqual(callRpc.result?.isError, true, "工具调用不应报错");
+  const payload = toolPayload(callRpc);
+  assert.equal(payload.ok, true);
+  assert.deepEqual(payload.accounts, [{ id: "acc1", name: "测试账户", folders: [] }]);
+
+  const reqs = seen.filter((f): f is Extract<Frame, { t: "req" }> => f.t === "req");
+  assert.ok(reqs.length > 0, "扩展侧应收到 req 帧");
+  assert.equal(reqs[0].op, "accounts.list", `应走 accounts.list，实际 ${reqs[0].op}`);
+});
+
+test("扩展未连接时 tools/call 返回业务错误而不是崩溃", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+  const sid = await handshake(port);
+
+  const call = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_folders", arguments: {} } },
+    { sessionId: sid },
+  );
+  assert.equal(call.status, 200);
+  const payload = toolPayload(parseRpc(await call.text()));
+  assert.equal(payload.ok, false);
+  assert.equal(payload.code, "THUNDERBIRD_NOT_CONNECTED");
+  assert.equal(payload.retryable, true);
+});
+
+test("只监听 127.0.0.1：本机非回环地址连不上", async (t) => {
+  const external = Object.values(os.networkInterfaces())
+    .flat()
+    .find((i): i is os.NetworkInterfaceInfo => !!i && i.family === "IPv4" && !i.internal);
+  if (!external) {
+    t.skip("没有非回环 IPv4 地址，跳过");
+    return;
+  }
+
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const reachable = await tryConnect(external.address, port);
+  assert.equal(reachable, false, `不得在 ${external.address}:${port} 上可达`);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200, "回环仍应可用");
+});
+
+function tryConnect(host: string, port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(1000, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+test("心跳：宿主定期发 ping，并对扩展的 ping 回 pong", async (t) => {
+  const b = bootBridge({ env: { TBMAIL_HEARTBEAT_MS: "40" } });
+  t.after(() => stopBridge(b));
+  await b.port;
+
+  const dec = new FrameDecoder();
+  const seen: Frame[] = [];
+  b.child.stdout.on("data", (chunk: Buffer) => seen.push(...dec.push(chunk)));
+
+  for (let i = 0; i < 100 && !seen.some((f) => f.t === "ping"); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(seen.some((f) => f.t === "ping"), "宿主应主动发出心跳 ping");
+
+  const before = seen.length;
+  b.child.stdin.write(encodeFrame({ t: "ping" }));
+  for (let i = 0; i < 100 && !seen.slice(before).some((f) => f.t === "pong"); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(seen.slice(before).some((f) => f.t === "pong"), "收到扩展 ping 应回 pong");
+});
+
+test("stdin 结束即优雅退出（exit 0），不留僵尸进程", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+  assert.ok(port > 0);
+
+  b.child.stdin.end();
+  const code = await waitExit(b.child, 5000);
+  assert.equal(code, 0, "stdin 关闭后应以 0 退出");
+  assert.equal(b.child.killed, false, "应是自然退出而非被 kill");
+});
+
+test("token 文件不可用时失败关闭：/mcp 一律 403，绝不无凭据放行", async (t) => {
+  const b = bootBridge({ tokenFileContent: null }); // 文件根本不存在
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const res = await mcpPost(port, INIT, { auth: "Bearer " });
+  assert.equal(res.status, 403);
+  const body = await res.text();
+  assert.doesNotMatch(body, /token/i, "403 响应体不得泄漏路径或细节");
+
+  const withEmpty = await mcpPost(port, INIT, { auth: null });
+  assert.equal(withEmpty.status, 403, "无凭据配置时连空 Authorization 也不得放行");
+  await withEmpty.text();
+
+  assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200, "健康检查仍应可用");
+});
+
+test("收尾：没有残留子进程", () => {
+  assert.equal(liveChildren.size, 0, `仍有残留子进程: ${liveChildren.size}`);
+});
