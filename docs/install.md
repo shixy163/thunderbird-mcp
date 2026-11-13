@@ -121,11 +121,7 @@ WARN  Thunderbird 正在运行，未改 prefs.js（TB 退出时会整文件重�
 
 两条路径，任选其一：
 
-**A. 从文件安装（推荐，TB 自带卸载入口）**
-
-附加组件和主题 → 齿轮 → **从文件安装附加组件** → 选 `dist/tbmail-mcp.xpi` → 添加 → 重启 Thunderbird。
-
-**B. 侧载（`about:debugging` 临时载入面板不可用时）**
+**A. 侧载（推荐；本机已实测，不依赖 xpi 安装链路）**
 
 ```bash
 node scripts/install.mjs --sideload
@@ -134,8 +130,15 @@ node scripts/install.mjs --sideload
 它把 `extension/` 整个目录拷到 `<profile>\extensions\tbmail-mcp@local\`（先删旧目录再写）。
 重启 TB 后同样会被 `userDisabled`，需点一次「启用」—— 除非第 2 步已经写好 `autoDisableScopes=0`。
 
+**B. 从文件安装（xpi）**
+
+附加组件和主题 → 齿轮 → **从文件安装附加组件** → 选 `dist/tbmail-mcp.xpi` → 添加 → 重启 Thunderbird。
+
+> ⚠️ xpi 由 `pack.mjs` 自写 zip 生成（本机无 `zip` 命令），结构已独立解压核对，
+> 但 **TB 本体是否接受该 zip 尚未实测**；若安装报「文件损坏」，改用 A。
+
 改完 `extension/` 的代码必须重新侧载或重装 xpi，否则 TB 里跑的还是旧版本
-（`npm run check` 的「扩展版本与仓库一致」就是抓这个）。
+（`npm run check` 的「扩展版本与仓库一致」就是抓这个）。MV2 后台脚本只在 TB 启动时读盘，**必须重启 TB**。
 
 ## 4. 接到 pi
 

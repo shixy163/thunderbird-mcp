@@ -62,9 +62,11 @@ npm run pack                       # 1) 产出 dist/bridge.cjs + dist/tbmail-mcp
 npm run install-bridge             # 2) 写 %APPDATA% 清单/启动器、HKCU 注册表、生成 token
 ```
 
-3. 装扩展并重启 Thunderbird：附加组件和主题 → 齿轮 → **从文件安装附加组件** → `dist/tbmail-mcp.xpi`
-   （本机没有 `about:debugging` 临时载入面板时，可用 `node scripts/install.mjs --sideload` 代替）
-   → 完全退出并重启 Thunderbird → `npm run check`
+3. 装扩展并重启 Thunderbird（**推荐 A，已实测**）：
+   - **A. 侧载**：`node scripts/install.mjs --sideload` → 完全退出并重启 Thunderbird
+   - **B. 从文件安装（xpi）**：附加组件和主题 → 齿轮 → **从文件安装附加组件** → `dist/tbmail-mcp.xpi` → 重启 Thunderbird
+   - 重启后若扩展显示「已禁用」，到附加组件页点一次 **启用**（侧载会被 `autoDisableScopes` 自动禁用）
+   → `npm run check`
 
 `npm run check` 全绿即就绪。健康态输出样例（首次安装 + TB 已重启）：
 
