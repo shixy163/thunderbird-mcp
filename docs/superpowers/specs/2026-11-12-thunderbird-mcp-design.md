@@ -158,8 +158,8 @@ Thunderbird 159（常开）
 
 | 工具 | 入参 | 出参（要点） |
 |---|---|---|
-| `search_messages` | `author?`, `subject?`, `body?`, `full_text?`, `from_date?`, `to_date?`, `folder?`, `unread?`, `has_attachment?`, `tags?`, `limit`(默认 20，上限 100), `offset?` | `{ok, total_estimate?, messages: [{id, subject, author, date, folder_id, folder_path, read, flagged, tags, size, has_attachments}]}` |
-| `get_message` | `id`, `max_body_chars`(默认 20000) | `{ok, id, subject, author, recipients[], cc[], date, folder_path, body_text, body_truncated, attachments: [{name, size, content_type, part_name}]}` |
+| `search_messages` | `author?`, `subject?`, `body?`, `full_text?`, `from_date?`, `to_date?`, `folder?`, `unread?`, `has_attachment?`, `tags?`, `limit`(默认 20，上限 100), `offset?` | `{ok, total_estimate?, messages: [{id, subject, author, date, folder_id, folder_path, read, flagged, tags, size, has_attachments}]}`<br>*2026-11-13 按真机实测回填：`messages[].id` 的类型**由 Thunderbird 决定**（本机实测为 number，不是 string）。* |
+| `get_message` | `id`（`string \| number`，原样透传）, `max_body_chars`(默认 20000) | `{ok, id, subject, author, recipients[], cc[], date, folder_path, body_text, body_truncated, attachments: [{name, size, content_type, part_name}]}`<br>*2026-11-13 按真机实测回填：`id` 入参接受 string/number 且**原样透传**（不 `String()`/`Number()` 转换），回包 id 与 TB 同类型。* |
 | `get_attachment` | `id`, `part_name`, `save_dir?`(默认 `~/Downloads/tbmail-mcp`) | `{ok, saved_path, size, sha256}` |
 | `list_folders` | `account?` | `{ok, accounts: [{id, name, folders: [{id, name, path, type, unread, total}]}]}` |
 | `search_addressbook` | `query`, `limit`(默认 10) | `{ok, contacts: [{id, display_name, emails[], organization?, phone?}]}` |
@@ -168,11 +168,11 @@ Thunderbird 159（常开）
 
 | 工具 | 入参 | 出参 | 底层 |
 |---|---|---|---|
-| `create_draft` | `to[]?`, `cc[]?`, `bcc[]?`, `subject`, `body_text`, `body_html?`, `is_plain_text?`(默认 true) | `{ok, draft_folder_path, message_id?}` | `messages.saveMessage({mode:"draft"})`（**不弹窗**） |
-| `move_message` | `ids[]`(≤100), `to_folder` | `{ok, moved: n}` | `messages.move` |
-| `mark_read` | `ids[]`(≤100), `read: boolean` | `{ok, updated: n}` | `messages.update({read})` |
-| `set_tags` | `ids[]`(≤100), `tags[]` | `{ok, updated: n, unknown_tags[]}` | `messages.update({tags})`，先 `messages.tags.list` 校验 |
-| `delete_message` | `ids[]`(≤100) | `{ok, deleted: n, moved_to_trash: true}` | `messages.delete`（不传 `deletePermanently`） |
+| `create_draft` | `to[]?`, `cc[]?`, `bcc[]?`, `subject`, `body_text`, `body_html?`, `is_plain_text?`(默认 true) | `{ok, mode, saved, message_id, draft_folder_path, messages[]?, note?}` — `message_id`/`draft_folder_path` 可能为 `null`（IMAP 常见：草稿已 APPEND，分类晚于调用），此时**必带 `note`** 指向默认账户草稿箱<br>*2026-11-13 按真机实测回填：新增 `message_id`/`note`；位置字段为 null 时不编路径。* | `messages.saveMessage({mode:"draft"})`（**不弹窗**） |
+| `move_message` | `ids[]`(≤100), `to_folder` | `{ok, requested, moved, folder_path}` — `requested`/`moved` **都是请求数**（TB 对已在目标文件夹的邮件静默跳过，无批量回执）<br>*2026-11-13 按真机实测回填：改为回 `requested`/`folder_path`。* | `messages.move` |
+| `mark_read` | `ids[]`(≤100), `read: boolean` | `{ok, updated: n, partial?, failed[]?}` — `updated` 是**实际成功数**；逐封调用，部分失败时 `ok` 仍为 true，`failed[]` 里是未成功的 id/code/message<br>*2026-11-13 按真机实测回填：`updated` 改回实际成功数并带 `partial`/`failed[]`。* | `messages.update({read})` |
+| `set_tags` | `ids[]`(≤100), `tags[]` | `{ok, updated: n, applied_tags[], unknown_tags[], partial?, failed[]?}` — `updated` 是**实际成功数**；`applied_tags` 是名字→tag key 解析后的实际值<br>*2026-11-13 按真机实测回填：新增 `applied_tags`/`partial`/`failed[]`，`updated` 为实际成功数。* | `messages.update({tags})`，先 `messages.tags.list` 校验 |
+| `delete_message` | `ids[]`(≤100) | `{ok, requested, deleted, deletion:"account_default", note?}` — `requested`/`deleted` **都是请求数**；**不是** `moved_to_trash:true`：不传 options 时走账户删除设置，IMAP「立即删除」不进回收站<br>*2026-11-13 按真机实测回填：`moved_to_trash` 删除，改 `deletion:"account_default"` + `note`。* | `messages.delete`（不传 options/`deletePermanently`） |
 
 **明确不存在**：`send_message`、`delete_permanently`、任何写文件到 TB 目录的工具。验收时断言 `tools/list` 中不出现。
 
@@ -282,7 +282,7 @@ native messaging 每帧 = 4 字节小端长度 + UTF-8 JSON。
 2. `search_messages` 命中一封真实邮件，`get_message` 返回正文与附件清单。
 3. `get_attachment` 落盘文件大小与 sha256 与 TB 中一致。
 4. `create_draft` 后草稿出现在草稿箱，收件人/主题/正文正确。
-5. `move_message` / `mark_read` / `set_tags` / `delete_message` 效果在 TB 界面可见，删除进回收站。
+5. `move_message` / `mark_read` / `set_tags` / `delete_message` 效果在 TB 界面可见；删除按账户删除设置处理（多数账户进回收站，IMAP「立即删除」不进）。
 6. 断言 `tools/list` **不含** `send_message`。
 7. 关 TB → 调用工具返回 `THUNDERBIRD_NOT_CONNECTED`；重开 TB → 恢复可用。
 

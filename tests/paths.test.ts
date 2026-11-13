@@ -21,6 +21,50 @@ test("允许 root 内子目录", () => {
   assert.equal(resolveSaveDir("invoices", [root]), path.join(root, "invoices"));
 });
 
+test("root 内已存在的子目录：返回真实路径（realpath），不破坏自动创建", () => {
+  const root = freshRoot();
+  const sub = path.join(root, "sub");
+  fs.mkdirSync(sub);
+  assert.equal(resolveSaveDir("sub", [root]), fs.realpathSync.native(sub));
+  assert.equal(resolveSaveDir("sub/deeper", [root]), fs.realpathSync.native(path.join(sub, "deeper")));
+  assert.ok(fs.statSync(path.join(sub, "deeper")).isDirectory(), "相对子目录仍应自动创建");
+});
+
+// 词法 containment 拦不住「根内预置的 symlink 目录」：mkdir 会静默通过，写入经链接落到根外。
+// Windows 下用 junction（普通用户可建，无需管理员）；建不出来就跳过并写明原因。
+test("拒绝 root 内指向根外的符号链接目录（realpath containment）", (t) => {
+  const root = freshRoot();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "tbmail-outside-"));
+  const link = path.join(root, "link");
+  try {
+    fs.symlinkSync(outside, link, "junction");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    fs.rmSync(outside, { recursive: true, force: true });
+    t.skip(`本机无权创建 junction（${code}），跳过符号链接逃逸用例`);
+    return;
+  }
+  try {
+    assert.throws(
+      () => resolveSaveDir("link", [root]),
+      (e: any) => e.name === "BridgeError" && e.code === "BAD_REQUEST",
+      "根内 symlink 指向根外时必须 BAD_REQUEST，不能静默写入根外",
+    );
+    assert.throws(
+      () => resolveSaveDir("link/sub", [root]),
+      (e: any) => e.name === "BridgeError" && e.code === "BAD_REQUEST",
+      "经 symlink 继续下探同样必须被拦下",
+    );
+  } finally {
+    try {
+      fs.rmdirSync(link);
+    } catch {
+      // 已是普通目录/已不存在都不影响清理
+    }
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("拒绝 ../ 穿越", () => {
   const root = freshRoot();
   assert.throws(() => resolveSaveDir("../../Windows", [root]), (e: any) => e.code === "BAD_REQUEST");

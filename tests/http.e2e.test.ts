@@ -758,6 +758,77 @@ test("空闲 TTL：超过 TTL 未活动的会话被清扫，再用即 404", asyn
   assert.ok(await handshake(port), "TTL 清扫后仍应能新建会话");
 });
 
+test("在飞长请求不被 TTL 清扫误杀（请求开始即刷新存活时间）", async (t) => {
+  // 为什么是这组参数（时间线推导，TTL=1200ms）：
+  //  - 清扫定时器的相位锚在服务启动（≈ 测试拿到端口那一刻），会话随后建立；设 Δ = 会话建立
+  //    晚于定时器起点的毫秒数（实测几毫秒到几十毫秒，上限取 600ms 做余量）。
+  //  - 清扫只在 tick 且 `now - lastSeen >= TTL` 时才淘汰，所以 tick 网格是
+  //    H+1200-Δ、H+2400-Δ…，**最早可能淘汰**的是 H+2400-Δ（Δ<600 时它晚于请求开始）。
+  //  - 空闲 1800ms 后发 700ms 慢请求：请求窗口 [H+1800, H+2500]。
+  //      无「请求开始 touch」→ 最后一个 touch 是 H，H+2400-Δ 落在窗口内 → 会话被清；
+  //      有 → 存活时间从 H+1800 重算，H+2400-Δ 只过了 600-Δ < TTL → 不会被判空闲。
+  // 用这组数而不是「请求 > TTL」：两次 touch 的语义本来就只能保证「从请求开始算有一整个 TTL」，
+  // 比 TTL 还长的单个请求不在本护栏承诺范围内。
+  const ttl = 1200;
+  const b = bootBridge({ env: { TBMAIL_SESSION_TTL_MS: String(ttl) } });
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const dec = new FrameDecoder();
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      if (f.t !== "req" || f.op !== "messages.query") continue;
+      const id = f.id;
+      // 慢扩展：故意拖过 TTL 边界才回包，模拟真实的长 tools/call。
+      setTimeout(() => {
+        b.child.stdin.write(encodeFrame({ t: "res", id, ok: true, data: { listId: null, messages: [] } }));
+      }, 700);
+    }
+  });
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const sid = await handshake(port);
+
+  // 先空闲掉大部分 TTL，让请求正好压在 TTL 边界上（真实场景：久闲后的第一次调用）。
+  await new Promise((r) => setTimeout(r, 1800));
+
+  const call = mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_messages", arguments: {} } },
+    { sessionId: sid },
+  ).then(async (res) => ({ status: res.status, text: await res.text() }));
+
+  let result: { status: number; text: string };
+  try {
+    // 客户端超时要远大于慢请求（700ms），这样断言失败只会是「会话被清/连接断」而不是「请求太慢」。
+    result = await Promise.race([
+      call,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("请求 5s 内未返回（会话被误清？）")), 5000)),
+    ]);
+  } catch (e) {
+    assert.fail(`在飞请求在 TTL 边界被误杀：${String(e)}`);
+  }
+
+  assert.equal(result.status, 200, `在飞请求不该因 TTL 被误杀，实际 ${result.status}: ${result.text.slice(0, 200)}`);
+  // 被误杀时的典型形状不是 500，而是「状态 200 + 空响应体」：工具已经执行完了，
+  // transport 却在写回包前被 close 掉——正是要防的那个故障。
+  assert.ok(
+    result.text.trim().length > 0,
+    "在飞请求在 TTL 边界被误杀：返回了空响应体（工具已执行但客户端拿不到结果）",
+  );
+  const rpc = parseRpc(result.text);
+  assert.notEqual(rpc.result?.isError, true, `工具调用不应报错: ${result.text.slice(0, 300)}`);
+  assert.deepEqual(toolPayload(rpc).messages, [], "慢请求的工具结果必须完整返回");
+
+  const log = fs.readFileSync(b.logFile, "utf8");
+  assert.doesNotMatch(log, new RegExp(`evict session=${sid}`), "在飞请求期间会话不得被当成空闲淘汰");
+
+  // 完成后会话仍在（完成时的 touch 也应生效）
+  const after = await mcpPost(port, { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }, { sessionId: sid });
+  assert.equal(after.status, 200, "请求完成后会话应仍然存在");
+  await after.text();
+});
+
 test("会话上限：超限淘汰最久未活动者，服务仍能接受新 initialize", async (t) => {
   const b = bootBridge({ env: { TBMAIL_MAX_SESSIONS: "2" } });
   t.after(() => stopBridge(b));

@@ -132,6 +132,8 @@ export async function startHttp(deps: HttpDeps): Promise<HttpHandle> {
         sendJson(res, 404, { error: "session not found" });
         return;
       }
+      // 与 POST 同理：先在开始处 refresh，避免长时间打开的 SSE 流被 TTL 清扫误杀。
+      touch(known.transport);
       await known.transport.handleRequest(req, res);
       // DELETE 已经把会话关掉（touch 会发现已不在 Map）；GET 则刷新存活时间。
       touch(known.transport);
@@ -189,6 +191,9 @@ export async function startHttp(deps: HttpDeps): Promise<HttpHandle> {
     }
 
     try {
+      // 请求**开始**时先 refresh 一次：长请求（tools/call 可达 30-60s）会跳越 TTL 边界，
+      // 只在完成后 touch 会让在飞会话被当成空闲清掉（表现为「已执行但客户端拿到断连」）。
+      if (!isNewSession) touch(transport);
       await transport.handleRequest(req, res, body);
       if (!isNewSession) touch(transport);
     } finally {
