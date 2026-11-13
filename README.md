@@ -27,6 +27,11 @@
 `%APPDATA%\tbmail-mcp\tbmail-mcp.cmd` → 宿主启动并监听 8765；TB 退出 → 管道关闭 → 宿主自杀退出。
 不常驻、不残留、不直读 mbox/数据库文件。
 
+只支持 stdio 的客户端（Claude Desktop 等）不需要 `mcp-remote` 之类的第三方代理：
+`npm run pack` 额外产出 `dist/stdio.cjs`，它是**独立进程里的纯转发器**
+（对客户端是 stdio MCP server，对宿主是 streamable HTTP client），
+仍然不影响上面这条生命周期规则——宿主退化时它会立刻报错退出。详见 [docs/mcp-clients.md](docs/mcp-clients.md) §6。
+
 ## 工具（10 个）
 
 | 工具 | 读/写 | 作用 |
@@ -101,11 +106,30 @@ token 文件内容已含 `Bearer ` 前缀，所以整个文件就是 `Authorizat
 `!command` 形式在 cmd.exe 下换成 `!type C:\Users\<你>\.tbmail-mcp\token`。
 更细的配置（含 `mcp.json` 直接写法、token 轮换）见 [docs/install.md](docs/install.md)。
 
+## 接到只支持 stdio 的客户端（Claude Desktop 等）
+
+`npm run pack` 会同时产出 `dist/stdio.cjs`（纯转发器，不用装第三方代理，token 也不落客户端配置）：
+
+```json
+{
+  "mcpServers": {
+    "thunderbird": {
+      "command": "node",
+      "args": ["D:\\Code\\thunderbird_skill\\dist\\stdio.cjs"]
+    }
+  }
+}
+```
+
+绝对路径、日志只走 stderr、失败立刻退出并给原因——细节与排障见
+[docs/mcp-clients.md](docs/mcp-clients.md) §6。
+
 ## 常用命令
 
 | 命令 | 作用 |
 |---|---|
-| `npm run pack` | 打包 `dist/bridge.mjs` + `dist/bridge.cjs` + `dist/tbmail-mcp.xpi` |
+| `npm run pack` | 打包 `dist/bridge.mjs` + `dist/bridge.cjs` + `dist/stdio.cjs` + `dist/tbmail-mcp.xpi` |
+| `npm run stdio` | 跑 stdio 入口源码版（给只支持 stdio 的客户端用，也可手动调试） |
 | `npm run xpi` | 只重打扩展包（改 `extension/` 后） |
 | `npm run install-bridge` | 安装/重装宿主（写注册表；可加 `--sideload`、`--dry-run`） |
 | `npm run check` | 全链路体检，逐项 OK/FAIL |

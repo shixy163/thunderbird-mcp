@@ -10,6 +10,7 @@
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node --experimental-strip-types src/bridge/main.ts",
+    "stdio": "node --experimental-strip-types src/stdio/main.ts",
     "install-bridge": "node --experimental-strip-types scripts/install.mjs",
     "uninstall-bridge": "node --experimental-strip-types scripts/uninstall.mjs",
     "check": "node --experimental-strip-types scripts/check.mjs",

@@ -1,7 +1,7 @@
 # 让其它 MCP 客户端接入 Thunderbird 服务
 
-本服务是 **streamable HTTP** 端点（不是 stdio），所以支持 HTTP 传输的客户端可以直连；
-只支持 stdio 的客户端需要一个本地代理（见 §6）。
+本服务的主端点是 **streamable HTTP**（`http://127.0.0.1:8765/mcp` + Bearer），支持 HTTP 传输的客户端可以直连；
+只支持 stdio 的客户端用项目自带的 stdio 入口 `dist/stdio.cjs`（见 §6），不需要第三方代理。
 
 ## 0. 两个不变量（先记住）
 
@@ -109,33 +109,61 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 
 ## 6. 只支持 stdio 的客户端（如 Claude Desktop）
 
-Claude Desktop 的配置只接受 `command`/`args`（stdio）。两种做法：
+本项目自带 stdio 入口 **`dist/stdio.cjs`**：`npm run pack` 时和 `bridge.cjs` 一起产出。
+它是**独立进程里的纯转发器**——对客户端是 stdio MCP server，对远端是 streamable HTTP client：
 
-**A. 用 `mcp-remote` 代理（无需改本项目）**
+```
+客户端 --stdio--> dist/stdio.cjs --HTTP+Bearer--> 127.0.0.1:8765/mcp --> 宿主 --> TB
+```
+
+所以不需要第三方代理，配置里也不用写 token。
+
+**Claude Desktop**（`%APPDATA%\Claude\claude_desktop_config.json`）：
 
 ```json
 {
   "mcpServers": {
     "thunderbird": {
-      "command": "npx",
-      "args": [
-        "-y", "mcp-remote", "http://127.0.0.1:8765/mcp",
-        "--allow-http",
-        "--header", "Authorization: Bearer <43字符token>"
-      ]
+      "command": "node",
+      "args": ["D:\\Code\\thunderbird_skill\\dist\\stdio.cjs"]
     }
   }
 }
 ```
 
+- `args` 必须是 `dist/stdio.cjs` 的**绝对路径**（客户端不继承你的 shell cwd）。
+- token 由入口自己读 `%USERPROFILE%\.tbmail-mcp\token`，**不要**写进客户端配置。
+- 覆盖默认值：在 `env` 里给 `TBMAIL_BRIDGE_URL`（远端 URL）/ `TBMAIL_TOKEN_FILE`（token 文件路径）。
+- **stdout 只有 JSON-RPC 帧**，日志/提示一律走 stderr；客户端把 stderr 隐藏了就先命令行自测：
+
+```bash
+npm run check          # 先确认宿主/扩展/token 都 OK
+npm run stdio          # 直接跑源码版，手打 JSON-RPC 行（或直接用客户端连）
+```
+
+- 失败**立刻退出**并给出原因：
+  - token 文件缺失/格式非法 → `token 不可用（PERMISSION_DENIED）… npm run check`
+  - Thunderbird 没开 → `连不上远端 … Thunderbird 未运行？`
+  - token 与宿主不一致 → `远端拒绝凭据（HTTP 401）…`
+- 运行中远端断开（例如 TB 重启）：代理**不自杀**，本次 `tools/call` 返回 JSON-RPC error，
+  下一次调用自动重连；写操作**不会被自动重试**（避免重复执行已生效的操作）。
+- 只转发 `tools/list` 与 `tools/call`（本服务本来只提供工具，没有 resources/prompts）。
+
+> 旧做法（仍可用，但不推荐）：用 `npx mcp-remote` 代理 HTTP 端点。缺点是 token 明文留在客户端配置、
+> 首次启动要联网拉包。
+>
+> ```json
+> {
+>   "mcpServers": {
+>     "thunderbird": {
+>       "command": "npx",
+>       "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp", "--allow-http", "--header", "Authorization: Bearer <43字符token>"]
+>     }
+>   }
+> }
+> ```
+>
 > `--allow-http` 是必需的（mcp-remote 默认只接受 https）。
-> 缺点：token 以明文留在客户端配置里；`npx` 首次启动要联网拉包。
-
-**B. 加一个 stdio 入口（尚未实现，属可选增强）**
-
-在宿主里加 `--stdio` 模式（直接 `StdioServerTransport` 暴露同样 10 个工具，再经本地 HTTP 转发给 TB），
-这样任何 stdio 客户端都能 `command: node` + `args: [".../bridge.cjs", "--stdio"]` 直连，不需要代理、也不落 token。
-需要新写代码 + 测试，走一次小 spec/plan。
 
 ## 7. 排障
 

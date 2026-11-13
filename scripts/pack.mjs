@@ -3,16 +3,22 @@
  * 打包产物（不改任何源码）：
  *   dist/bridge.mjs        真正的桥 bundle（esbuild，platform=node，format=esm）
  *   dist/bridge.cjs        CJS 引导入口，`.cmd` 启动器调它
+ *   dist/stdio.mjs         stdio 入口 bundle（给只支持 stdio 的 MCP 客户端用的纯转发器）
+ *   dist/stdio.cjs         CJS 引导入口，客户端配置里直接 `command: node`
  *   dist/tbmail-mcp-<ver>.xpi / dist/tbmail-mcp.xpi   扩展包（根目录带 manifest.json）
  *
  * 为什么不是「CJS 单文件」：src/bridge/main.ts 用了顶层 await（等 startHttp 解析），
  * esbuild 的 cjs 输出格式不支持 TLA，会直接报错。改输出格式属于 src 的改动范围，
  * 因此 bundle 走 ESM，再补一个 3 行的 CJS 引导文件，让宿主入口仍是 `bridge.cjs`。
+ * stdio 入口同款处理（同样可能有顶层 await）。
+ *
+ * 注意：CJS 引导里的动态 `import()` 不认 bundle 的「直接执行判断」（process.argv[1]
+ * 指向 .cjs 而不是 .mjs），所以 src/stdio/main.ts 的入口判断同时接受这两个文件名。
  *
  * 用法：
  *   node scripts/pack.mjs                # bundle + xpi
  *   node scripts/pack.mjs --xpi-only     # 只重打 xpi（改扩展侧代码时用）
- *   node scripts/pack.mjs --skip-xpi     # 只打宿主
+ *   node scripts/pack.mjs --skip-xpi     # 只打宿主与 stdio 入口
  */
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -39,19 +45,20 @@ const version = JSON.parse(fs.readFileSync(path.join(root, "extension", "manifes
 fs.mkdirSync(dist, { recursive: true });
 
 if (!xpiOnly) {
-  await bundleHost();
-  writeCjsShim();
+  await bundle("bridge", path.join(root, "src", "bridge", "main.ts"));
+  await bundle("stdio", path.join(root, "src", "stdio", "main.ts"));
 }
 
 const xpi = skipXpi ? null : packXpi();
 report(xpi);
 
-// ---------------------------------------------------------------- host
+// ---------------------------------------------------------------- entries
 
-async function bundleHost() {
-  const outfile = path.join(dist, "bridge.mjs");
+/** ESM bundle + CJS 引导，让客户端两种入口都能用。 */
+async function bundle(name, entry) {
+  const outfile = path.join(dist, `${name}.mjs`);
   await build({
-    entryPoints: [path.join(root, "src", "bridge", "main.ts")],
+    entryPoints: [entry],
     outfile,
     bundle: true,
     platform: "node",
@@ -61,15 +68,16 @@ async function bundleHost() {
     sourcemap: false,
     logLevel: "warning",
   });
-  console.log(`OK   host bundle  ${rel(outfile)}  ${size(outfile)}`);
+  console.log(`OK   ${name} bundle  ${rel(outfile)}  ${size(outfile)}`);
+  writeCjsShim(name);
 }
 
-function writeCjsShim() {
-  const shim = path.join(dist, "bridge.cjs");
+function writeCjsShim(name) {
+  const shim = path.join(dist, `${name}.cjs`);
   const content = `// 由 scripts/pack.mjs 生成，请勿手改。
-// bundle 是 ESM（src/bridge/main.ts 用了顶层 await，CJS 无法表达），这里做 CJS 入口转发。
-import("./bridge.mjs").catch((e) => {
-  console.error("[tbmail] bridge 启动失败:", e);
+// bundle 是 ESM（入口用了顶层 await，CJS 无法表达），这里做 CJS 入口转发。
+import("./${name}.mjs").catch((e) => {
+  console.error("[tbmail] ${name} 启动失败:", e);
   process.exit(1);
 });
 `;
@@ -150,6 +158,7 @@ function report(xpiFile) {
     if (sha) console.log(`\nxpi SHA256: ${sha.replace(/\s+/g, "")}`);
   }
   console.log("\n下一步：node scripts/install.mjs");
+  console.log(`stdio 客户端：command=node, args=["${path.join(dist, "stdio.cjs")}"]（见 docs/mcp-clients.md §6）`);
 }
 
 function rel(p) {
