@@ -71,15 +71,23 @@ OK   mark_read 可调用                    {"ok":true,"updated":1,"partial":fal
 | IMAP 文件夹名编码 | 观察 | 部分 IMAP 文件夹 `path` 是 modified UTF-7（如 `/&eYWQUw-`）；用 id 或 `folders.resolve` 的包含匹配可正常工作 |
 | 发信 | **刻意不做** | 需升到 C 档时：加 `messages.send` 权限 + `TBMAIL_ALLOW_SEND=1` 才注册 `send_message` |
 
-## 5. 接入 MCP 客户端（pi）
+## 5. 接入 MCP 客户端（pi）——实测输出
 
 ```bash
-# token 文件内容形如 "Bearer <43字符>"，可直接作为 header 值
-pi mcp add thunderbird --url http://127.0.0.1:8765/mcp \
-  --header "Authorization: $(cat ~/.tbmail-mcp/token)"
-pi mcp list        # 应显示 connected，10 个工具
+# 注意：--header 语法是 KEY=VALUE（不是 KEY: VALUE，写错会报 --header expects KEY=VALUE）
+$ pi mcp add thunderbird --url http://127.0.0.1:8765/mcp \
+    --header "Authorization=!cat C:/Users/<你>/.tbmail-mcp/token"
+Added global MCP server "thunderbird" in C:\Users\<你>\.pi\agent\mcp.json.
+
+$ pi mcp list
+thunderbird: connected, 10 tools (codemode, global)
+  http://127.0.0.1:8765/mcp
+  tools: list_folders, search_messages, get_message, get_attachment, search_addressbook,
+         create_draft, move_message, mark_read, set_tags, delete_message
 ```
 
+> `!cat <token 文件>`：pi 每次连接时现读 token（文件内容本身就是 `Bearer <43字符>`），
+> 重新生成 token 后无需改配置。
 > 前提：Thunderbird 正在运行（服务随 TB 生命周期存在）。
 > 若 Thunderbird 未运行，工具调用会返回 `THUNDERBIRD_NOT_CONNECTED`（可重试）。
 
@@ -87,6 +95,6 @@ pi mcp list        # 应显示 connected，10 个工具
 
 ```bash
 npm run check                      # 11 项体检（token/注册表/清单/端口/连接/扩展版本）
-node --test "tests/**/*.test.ts"   # 315 项
+node --test "tests/**/*.test.ts"   # 318 项
 npm run pack                       # 重打 bundle 与 xpi（改扩展后必须重启 TB 才生效）
 ```
