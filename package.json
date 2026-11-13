@@ -10,7 +10,11 @@
     "test": "node --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node --experimental-strip-types src/bridge/main.ts",
-    "pack": "node scripts/pack.mjs"
+    "install-bridge": "node scripts/install.mjs",
+    "uninstall-bridge": "node scripts/uninstall.mjs",
+    "check": "node scripts/check.mjs",
+    "pack": "node scripts/pack.mjs",
+    "xpi": "node scripts/pack.mjs --xpi-only"
   },
   "keywords": [],
   "author": "",
