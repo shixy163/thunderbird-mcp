@@ -20,13 +20,39 @@ const HEARTBEAT_MS = positiveInt(process.env.TBMAIL_HEARTBEAT_MS) ?? 15_000;
 function arg(name: string, dflt?: string): string | undefined {
   const flag = `--${name}`;
   const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
-  if (eq) return eq.slice(flag.length + 1);
+  if (eq !== undefined) return nonEmpty(name, eq.slice(flag.length + 1));
   const i = process.argv.indexOf(flag);
-  return i >= 0 ? process.argv[i + 1] : dflt;
+  if (i < 0) return dflt;
+  const value = process.argv[i + 1];
+  // flag 存在但没有值（是最后一个参数，或后面紧跟另一个 --flag）：必须报错，
+  // 绝不能静默回退默认值——那会把 --port 打错变成「监听默认端口」的静默事故。
+  if (value === undefined || value.startsWith("--")) {
+    argErrors.push(`--${name} 缺少取值`);
+    return undefined;
+  }
+  return value;
 }
 
+function nonEmpty(name: string, value: string): string {
+  if (value === "") argErrors.push(`--${name} 缺少取值`);
+  return value;
+}
+
+const argErrors: string[] = [];
+
+// 先把所有 flag 读完，再建 logger：arg() 自身也可能报错，需要 logger 落地。
 const portFile = arg("port-file");
+const rawPort = arg("port");
+const tokenFile = arg("token-file");
 const logger = new FileLogger(arg("log-file"));
+
+if (argErrors.length > 0) {
+  for (const m of argErrors) {
+    logger.error(m);
+    process.stderr.write(`${m}\n`);
+  }
+  process.exit(1);
+}
 const rpc = new RpcClient((f) => writeOut(f));
 
 let heartbeat: NodeJS.Timeout | undefined;
@@ -86,17 +112,17 @@ async function shutdown(reason: string): Promise<void> {
   process.exit(0);
 }
 
-// ---- MCP 方向：token -> server -> http ----
-const port = parsePort(arg("port", "8765"));
+// ---- MCP 方向：token -> server 工厂 -> http ----
+const port = parsePort(rawPort);
 if (port === null) {
-  logger.error(`--port 非法: ${arg("port")}`);
+  logger.error(`--port 非法: ${rawPort}`);
   process.exit(1);
 }
 
-const token = loadToken(arg("token-file"));
-const mcp = createBridgeServer({ rpc });
+const token = loadToken(tokenFile);
 try {
-  http = await startHttp({ mcp, rpc, token, port, logger });
+  // 每个会话一个 McpServer 实例（单 transport = 单会话会让客户端重连直接 400）。
+  http = await startHttp({ createServer: () => createBridgeServer({ rpc }), rpc, token, port, logger });
 } catch (e) {
   logger.error(`HTTP 启动失败(port=${port}): ${String(e)}`);
   process.exit(1);

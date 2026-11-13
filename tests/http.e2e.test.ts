@@ -7,6 +7,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { encodeFrame, FrameDecoder, type Frame } from "../src/protocol/frames.ts";
+import { startHttp } from "../src/bridge/http.ts";
+import { BridgeError } from "../src/protocol/errors.ts";
+import { RpcClient } from "../src/protocol/rpc.ts";
+import { FileLogger } from "../src/bridge/log.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -365,6 +369,113 @@ test("token 文件不可用时失败关闭：/mcp 一律 403，绝不无凭据�
   await withEmpty.text();
 
   assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200, "健康检查仍应可用");
+});
+
+test("flag 缺值：`--port` 在末尾时必须报错退出（exit 1），不静默回退默认端口", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tbmail-arg-"));
+  const logFile = path.join(dir, "b.log");
+  const child = spawn(
+    process.execPath,
+    ["--experimental-strip-types", "src/bridge/main.ts", "--log-file", logFile, "--port"],
+    { cwd: ROOT, stdio: ["pipe", "pipe", "pipe"] },
+  );
+  child.stdin.on("error", () => {});
+  try {
+    const code = await waitExit(child, 5000);
+    assert.equal(code, 1, "缺值的 flag 必须以 1 退出");
+    const log = fs.readFileSync(logFile, "utf8");
+    assert.match(log, /--port 缺少取值/, `日志应写明缺值，实际: ${log}`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("host 守卫：startHttp 拒绝非 127.0.0.1（不靠调用方自律）", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tbmail-host-"));
+  const logger = new FileLogger(path.join(dir, "b.log"));
+  const rpc = new RpcClient(() => {});
+  try {
+    for (const host of ["0.0.0.0", "::", "127.0.0.2"]) {
+      // 若守卫失效（变异注入），startHttp 会真的监听成功：必须关掉，否则测试进程挂住。
+      const outcome = await startHttp({
+        createServer: () => {
+          throw new Error("守卫应在装配 server 之前生效");
+        },
+        rpc,
+        token: TOKEN,
+        port: 0,
+        host,
+        logger,
+      }).then(
+        (handle) => ({ ok: true as const, handle }),
+        (e: unknown) => ({ ok: false as const, e }),
+      );
+
+      if (outcome.ok) {
+        await outcome.handle.close();
+        assert.fail(`host=${host} 应抛 BAD_REQUEST，但真的监听了`);
+      }
+      assert.ok(outcome.e instanceof BridgeError, `host=${host} 应抛 BridgeError，实际: ${String(outcome.e)}`);
+      assert.equal(outcome.e.code, "BAD_REQUEST", `host=${host} 错误码应为 BAD_REQUEST`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("会话隔离：两次独立 initialize 都返回 200，session id 不同（客户端重启重连）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const first = await mcpPost(port, INIT);
+  assert.equal(first.status, 200);
+  const sid1 = first.headers.get("mcp-session-id");
+  await first.text();
+  assert.ok(sid1, "第一个会话应返回 mcp-session-id");
+
+  // 关键场景：同一个宿主进程上再来一次 initialize（MCP 客户端重启后重连）。
+  const second = await mcpPost(port, INIT);
+  assert.equal(second.status, 200, "第二个会话必须能建立；单 transport 时代这里会是 400");
+  const sid2 = second.headers.get("mcp-session-id");
+  await second.text();
+  assert.ok(sid2, "第二个会话应返回 mcp-session-id");
+  assert.notEqual(sid1, sid2, "两个会话的 session id 必须不同");
+});
+
+test("会话隔离：新会话建立后，旧 session id 仍可调 tools/list", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const sid1 = await handshake(port);
+  const sid2 = await handshake(port);
+  assert.notEqual(sid1, sid2, "两个会话应是独立实例");
+
+  const list = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid1 });
+  assert.equal(list.status, 200, "旧会话在新会话建立后不得被踢掉");
+  const names = (parseRpc(await list.text()).result?.tools ?? []).map((x: any) => x.name);
+  assert.ok(names.includes("list_folders"), `旧会话的 tools/list 应正常，实际: ${names}`);
+});
+
+test("不带 session id 的业务请求返回 400（不是 500、不崩溃）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const call = await mcpPost(port, {
+    jsonrpc: "2.0",
+    id: 9,
+    method: "tools/call",
+    params: { name: "list_folders", arguments: {} },
+  });
+  assert.equal(call.status, 400);
+  const body = await call.text();
+  assert.match(body, /mcp-session-id/i, `400 应指出缺少 session id，实际: ${body}`);
+
+  // 进程仍然健康：随后正常 initialize 必须成功。
+  assert.equal((await mcpPost(port, INIT)).status, 200, "400 之后服务应仍然可用");
 });
 
 test("收尾：没有残留子进程", () => {
