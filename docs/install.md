@@ -147,7 +147,13 @@ node scripts/install.mjs --sideload
 - 11 个工具按「读 / 写 / 发送」分组，逐项勾选即生效（无需保存）。
 - **`send_message` 默认关闭**，必须在选项页手动勾选「发送邮件」后才会出现在 AI 的工具列表里；
   AI 侧没有任何工具能改这些开关。
-- 顶部显示 `MCP 宿主：已连接（v0.1.0）` 或 `未连接（Thunderbird 未运行？）`，用于快速判断扩展是否连上宿主。
+- **首次勾选发信会弹出 Thunderbird 权限确认**：`messages.send` 是 TB 的可选权限
+  （`OptionalOnlyPermission`，不能写进 `manifest.permissions` 预授予），只能在你的点击手势里申请。
+  选「拒绝」则开关保持关闭并显示红色提示；「全部启用」被拒绝时其余 10 个工具照常启用、发信保持关闭。
+- **取消勾选「发送邮件」、点「全部停用」或「恢复默认」会撤销该权限**；如果你在
+  `about:addons` → 权限里手动撤销了发信权限，扩展也会自动把 `send_message` 开关关掉，
+  不会出现「开关开着但一调就报 `PERMISSION_DENIED`」的不一致状态。
+- 顶部显示 `MCP 宿主：已连接（v0.2.0）` 或 `未连接（Thunderbird 未运行？）`，用于快速判断扩展是否连上宿主。
 - 三个总按钮：「全部启用」「全部停用」「恢复默认（10 开 1 关）」。
 - 开关状态存在扩展的 `browser.storage.local`（键 `toolSwitches`）；改了开关不需要重启 TB，
   宿主会收到 `settings.changed` 通知并向已连上的 MCP 客户端发 `tools/list_changed`。
@@ -220,7 +226,9 @@ npm run uninstall-bridge -- --purge      # 连 token 与日志一起删
 - 宿主只监听 `127.0.0.1:8765`，`/mcp` 必须带 Bearer token；`/healthz` 无鉴权但只回 `{ok, connected}`。
 - token 是 32 字节随机数，落在 `~/.tbmail-mcp/token`（0600），**不进日志、不进 git**。
 - 日志 `~/.tbmail-mcp/bridge.log` 超过 5MB 轮转为 `.1`，只记连接状态与 op 名。
-- 扩展权限只含读、草稿、移动、更新、删除、标签、通讯录；**没有发信权限**。
+- 扩展预授予权限只含读、草稿、移动、更新、删除、标签、通讯录和 `storage`；**发信权限（`messages.send`）是可选权限**，
+  只有你在选项页勾选「发送邮件」并在权限弹窗里点允许后才会授予，取消勾选/全部停用/恢复默认即撤销；
+  没有任何 `compose.send`、账号设置或永久删除权限。
 
 ## 8. 已知限制
 

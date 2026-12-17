@@ -229,7 +229,6 @@ const EXPECTED_PERMISSIONS = [
   "messagesDelete",
   "messagesTags",
   "messages.save",
-  "messages.send",
   "accountsRead",
   "addressBooks",
 ] as const;
@@ -238,12 +237,18 @@ const manifestPath = path.join(EXT_DIR, "manifest.json");
 const manifestRaw = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : "";
 const manifest = manifestRaw ? JSON.parse(manifestRaw) : ({} as any);
 
-test("manifest 的权限恰好是那 11 个（发信权限仅 messages.send，不含撰写发送权限）", () => {
+test("manifest 的预授予权限恰好是那 10 个（messages.send 是可选权限，见下一条）", () => {
   assert.deepEqual([...manifest.permissions].sort(), [...EXPECTED_PERMISSIONS].sort());
   const forbidden = manifest.permissions.filter((p: string) => /compose/i.test(p));
   assert.deepEqual(forbidden, [], `出现了撰写发信权限: ${forbidden.join(", ")}`);
   const sendPerms = manifest.permissions.filter((p: string) => /send/i.test(p));
-  assert.deepEqual(sendPerms, ["messages.send"]);
+  assert.deepEqual(sendPerms, [], "messages.send 是 OptionalOnlyPermission，不能放进 permissions");
+});
+
+test("messages.send 只能出现在 optional_permissions（TB 要求运行时用户手势授权）", () => {
+  assert.deepEqual(manifest.optional_permissions, ["messages.send"]);
+  const forbidden = (manifest.optional_permissions ?? []).filter((p: string) => /compose/i.test(p));
+  assert.deepEqual(forbidden, [], `出现了撰写发信权限: ${forbidden.join(", ")}`);
 });
 
 test("manifest 是 MV2 + persistent background + 固定 gecko id", () => {

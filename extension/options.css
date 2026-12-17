@@ -95,3 +95,8 @@ footer {
   font-size: 0.85rem;
   opacity: 0.75;
 }
+
+.perm-hint {
+  font-size: 0.85rem;
+  color: #c0392b;
+}

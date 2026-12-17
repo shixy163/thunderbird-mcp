@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Thunderbird MCP Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "为本地 MCP 服务提供 Thunderbird 邮件读写与发送能力",
   "browser_specific_settings": {
     "gecko": {
@@ -17,10 +17,10 @@
     "messagesDelete",
     "messagesTags",
     "messages.save",
-    "messages.send",
     "accountsRead",
     "addressBooks"
   ],
+  "optional_permissions": ["messages.send"],
   "background": {
     "scripts": [
       "rpc.js",

@@ -150,6 +150,9 @@ const SEND_ALLOWED_FILES = new Set([
   "src/protocol/rpc.ts",
 ]);
 
+/** 这些文件允许出现权限名字面量 "messages.send"（用于 browser.permissions.* 检查/申请），但不允许调 API。 */
+const PERMISSION_LITERAL_FILES = new Set(["extension/options.js", "extension/background.js"]);
+
 function scanSource(src: string, relPath = ""): string[] {
   const code = maskComments(src);
   const hits: string[] = [];
@@ -157,8 +160,13 @@ function scanSource(src: string, relPath = ""): string[] {
     const m = code.match(re);
     if (m) hits.push(`${label}: ${m[0]}`);
   }
-  const sendAllowed = SEND_ALLOWED_FILES.has(relPath.replace(/\\/g, "/"));
-  const sendHits = [...code.matchAll(/\bmessages\.send(Message)?\b/g)];
+  const rel = relPath.replace(/\\/g, "/");
+  const sendAllowed = SEND_ALLOWED_FILES.has(rel);
+  // 权限 API 的权限名是个字符串：白名单文件里把 "messages.send" 字面量抹掉后再扫 API 调用
+  const sendCode = PERMISSION_LITERAL_FILES.has(rel)
+    ? code.replace(/(["'`])messages\.send\1/g, "")
+    : code;
+  const sendHits = [...sendCode.matchAll(/\bmessages\.send(Message)?\b/g)];
   if (!sendAllowed && sendHits.length > 0) hits.push(`发信 API: ${sendHits[0][0]}`);
   return hits;
 }
@@ -190,6 +198,15 @@ test("扫描器自己认得违规写法（自证，避免空转成假绿）", ()
     "发信 API: messages.sendMessage",
   ]);
   assert.deepEqual(scanSource("await messenger.messages.sendMessage(details);", "extension/adapters/messages.js"), []);
+  // 权限名字面量：只在选项页/background 放行，且放行字面量不放行 API 调用
+  assert.deepEqual(scanSource('browser.permissions.request({ permissions: ["messages.send"] });', "extension/options.js"), []);
+  assert.deepEqual(scanSource('browser.permissions.contains({ permissions: ["messages.send"] });', "extension/background.js"), []);
+  assert.deepEqual(scanSource('browser.permissions.contains({ permissions: ["messages.send"] });', "extension/rpc.js"), [
+    "发信 API: messages.send",
+  ]);
+  assert.deepEqual(scanSource('await messenger.messages.sendMessage(details); // 调 API', "extension/background.js"), [
+    "发信 API: messages.sendMessage",
+  ]);
   assert.deepEqual(scanSource("await browser.compose.send(tabId);", "extension/background.js"), [
     "撰写发信 API: compose.send",
   ]);

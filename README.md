@@ -3,7 +3,8 @@
 让 AI 客户端（pi 等）**直接操作你本机的 Thunderbird 邮箱**：搜索、读信、取附件、查通讯录，以及建草稿、移动、标记已读、打标签、删除，和直接发信。
 
 > **发信默认关闭。** `send_message` 工具默认不注册（`tools/list` 只有 10 个工具）；
-> 只有你在 Thunderbird「附加组件和主题 → Thunderbird MCP Bridge → 选项」里**手动勾选**「发送邮件」后，
+> 只有你在 Thunderbird「附加组件和主题 → Thunderbird MCP Bridge → 选项」里**手动勾选**「发送邮件」并
+> 在弹出的权限确认中选择允许后（`messages.send` 是可选权限，TB 不允许写进 manifest 预授予），
 > 宿主才会在 1 秒内把它加入工具列表（并向已连上的客户端发 `list_changed`）。
 > 扩展**没有任何让 AI 改开关的工具**，也不提供任何 `setting/toggle/switch/enable/disable` 类工具，
 > 所以 AI 不能给自己解锁发信能力。发信走 `messages.sendMessage`（不申请 `compose.send`）。

@@ -110,10 +110,13 @@
 
 ### 5.1 manifest
 
-- `permissions` 新增：`"messages.send"`、`"storage"`（共 11 项）。
+- `permissions` 新增：`"storage"`（共 10 项：原 9 项 + storage）。
+- **`messages.send` 不能放进 `permissions`**：TB 159 的 `messages.json` 把它声明为 `$extend: "OptionalOnlyPermission"`（只能放 `optional_permissions`，写进 `permissions` 会被 TB 忽略且不注入 `sendMessage` 方法，实测报 `messenger.messages.sendMessage is not a function`）。因此新增 `"optional_permissions": ["messages.send"]`。
+- 发信授权流（选项页）：`send_message` 勾选时在用户手势里同步调用 `browser.permissions.request({permissions:["messages.send"]})`，用户允许后才写 `toolSwitches.send_message=true`；拒绝则回滚勾选并显示提示。「全部启用」被拒时其余 10 个工具启用、发信保持关闭（等价 `resetDefaults`）。取消勾选 / 全部停用 / 恢复默认调用 `browser.permissions.remove` 撤销权限。`background.js` 监听 `browser.permissions.onRemoved`（外部撤销时把开关置 false）并在启动时用 `permissions.contains` 对齐一次。扩展 adapter 在方法缺失时抛 `PERMISSION_DENIED`，提示去选项页勾选并允许。
 - 新增 `options_ui`：`{ "page": "options.html", "open_in_tab": false }`。
+- `version` 升到 `0.2.0`。
 - description 更新（去掉「不含发信」）。
-- 负向测试更新：权限断言加入 `messages.send`、`storage`；仍**禁止** `compose.send`、`deletePermanently`。
+- 负向测试更新：权限断言 = 原 9 项 + `storage`（不含 `messages.send`），且断言 `optional_permissions` 为 `["messages.send"]`；仍**禁止** `compose.send`、`deletePermanently`。
 
 ### 5.2 新文件
 

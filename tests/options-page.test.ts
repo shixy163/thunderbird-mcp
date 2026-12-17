@@ -101,3 +101,191 @@ test("manifest 注册了 options_ui 且 options.html 存在", () => {
   assert.equal(manifest.options_ui?.open_in_tab, false);
   assert.ok(fs.existsSync(path.join(EXT_DIR, "options.html")));
 });
+
+// ---- 发信权限（OptionalOnlyPermission）流程：静态断言 + 行为用例 ----
+
+test("options.js 通过 browser.permissions 申请/撤销 messages.send，manifest 归入 optional_permissions", () => {
+  assert.match(js, /messages\.send/);
+  assert.match(js, /permissions\.request/);
+  assert.match(js, /permissions\.remove/);
+  assert.match(js, /permissions\.contains/);
+  assert.deepEqual(manifest.optional_permissions, ["messages.send"]);
+  assert.ok(!(manifest.permissions || []).includes("messages.send"), "messages.send 不得出现在 permissions");
+});
+
+function setupOptions(opts: { sendGranted: boolean; initial?: Record<string, boolean>; hasPermission?: boolean }) {
+  const store: Record<string, any> = {};
+  if (opts.initial) store.toolSwitches = { ...opts.initial };
+  const handlers: Record<string, Function> = {};
+  const sendCb: any = {
+    checked: false,
+    getAttribute: () => "send_message",
+    addEventListener: (ev: string, fn: Function) => {
+      handlers["change:send_message"] = fn;
+    },
+  };
+  const otherCb: any = {
+    checked: true,
+    getAttribute: () => "search_messages",
+    addEventListener: (ev: string, fn: Function) => {
+      handlers["change:search_messages"] = fn;
+    },
+  };
+  const elements: Record<string, any> = {
+    "send-perm-hint": { textContent: "", hidden: true },
+    status: { textContent: "", classList: { add: () => {}, remove: () => {} } },
+    "btn-all-on": {
+      addEventListener: (_: string, fn: Function) => {
+        handlers["click:all-on"] = fn;
+      },
+    },
+    "btn-all-off": {
+      addEventListener: (_: string, fn: Function) => {
+        handlers["click:all-off"] = fn;
+      },
+    },
+    "btn-reset": {
+      addEventListener: (_: string, fn: Function) => {
+        handlers["click:reset"] = fn;
+      },
+    },
+  };
+  const permissionCalls: string[] = [];
+  let hasPerm = opts.hasPermission ?? opts.sendGranted;
+  const sandbox: any = {
+    document: {
+      querySelectorAll: (sel: string) => (sel === "input[data-tool]" ? [sendCb, otherCb] : []),
+      querySelector: () => null,
+      getElementById: (id: string) => elements[id] ?? null,
+      addEventListener: (ev: string, fn: Function) => {
+        if (ev === "DOMContentLoaded") handlers.domready = fn;
+      },
+    },
+    browser: {
+      storage: {
+        local: {
+          get: async (k: string) => (k in store ? { [k]: store[k] } : {}),
+          set: async (obj: any) => {
+            Object.assign(store, obj);
+          },
+        },
+      },
+      permissions: {
+        contains: async () => hasPerm,
+        request: async () => {
+          permissionCalls.push("request");
+          if (opts.sendGranted) hasPerm = true;
+          return opts.sendGranted;
+        },
+        remove: async () => {
+          permissionCalls.push("remove");
+          hasPerm = false;
+          return true;
+        },
+      },
+      runtime: { sendMessage: async () => ({ connected: true, version: "0.2.0" }) },
+    },
+    console,
+  };
+  vm.createContext(sandbox);
+  for (const rel of ["rpc.js", "storage.js", "options.js"]) {
+    const file = path.join(EXT_DIR, rel);
+    vm.runInContext(fs.readFileSync(file, "utf8"), sandbox, { filename: file });
+  }
+  const ticks = async (n = 6) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+  return {
+    store,
+    handlers,
+    sendCb,
+    otherCb,
+    elements,
+    permissionCalls,
+    ticks,
+    async start() {
+      handlers.domready();
+      await ticks();
+    },
+  };
+}
+
+test("勾选 send_message 但用户拒绝权限 → 保持关闭、回滚勾选并显示提示", async () => {
+  const o = setupOptions({ sendGranted: false });
+  await o.start();
+  o.sendCb.checked = true;
+  o.handlers["change:send_message"]();
+  await o.ticks();
+  assert.deepEqual(o.permissionCalls, ["request"]);
+  assert.equal(o.store.toolSwitches.send_message, false);
+  assert.equal(o.sendCb.checked, false);
+  assert.equal(o.elements["send-perm-hint"].hidden, false);
+  assert.match(o.elements["send-perm-hint"].textContent, /未授予发信权限/);
+});
+
+test("勾选 send_message 且用户授权 → 写入开关 true 并清空提示", async () => {
+  const o = setupOptions({ sendGranted: true, hasPermission: false });
+  await o.start();
+  o.sendCb.checked = true;
+  o.handlers["change:send_message"]();
+  await o.ticks();
+  assert.deepEqual(o.permissionCalls, ["request"]);
+  assert.equal(o.store.toolSwitches.send_message, true);
+  assert.equal(o.sendCb.checked, true);
+  assert.equal(o.elements["send-perm-hint"].hidden, true);
+});
+
+test("取消勾选 send_message → 关开关并撤销 messages.send 权限", async () => {
+  const o = setupOptions({
+    sendGranted: true,
+    hasPermission: true,
+    initial: { send_message: true },
+  });
+  await o.start();
+  assert.equal(o.sendCb.checked, true);
+  o.sendCb.checked = false;
+  o.handlers["change:send_message"]();
+  await o.ticks();
+  assert.equal(o.store.toolSwitches.send_message, false);
+  assert.deepEqual(o.permissionCalls, ["remove"]);
+});
+
+test("全部启用被拒权 → 其余 10 个启用、send_message 保持关闭并提示", async () => {
+  const o = setupOptions({ sendGranted: false });
+  await o.start();
+  o.handlers["click:all-on"]();
+  await o.ticks();
+  assert.deepEqual(o.permissionCalls, ["request"]);
+  assert.equal(o.store.toolSwitches.send_message, false);
+  for (const n of NAMES.filter((x) => x !== "send_message")) {
+    assert.equal(o.store.toolSwitches[n], true, `${n} 应为 true`);
+  }
+  assert.match(o.elements["send-perm-hint"].textContent, /其余 10 个工具/);
+});
+
+test("启动对齐：旧数据 send_message=true 但权限不存在 → 回落 false", async () => {
+  const o = setupOptions({
+    sendGranted: false,
+    hasPermission: false,
+    initial: { send_message: true },
+  });
+  await o.start();
+  assert.equal(o.store.toolSwitches.send_message, false);
+  assert.equal(o.sendCb.checked, false);
+});
+
+test("恢复默认 / 全部停用 → 撤销 messages.send 权限", async () => {
+  const a = setupOptions({ sendGranted: true, hasPermission: true, initial: { send_message: true } });
+  await a.start();
+  a.handlers["click:reset"]();
+  await a.ticks();
+  assert.equal(a.store.toolSwitches.send_message, false);
+  assert.ok(a.permissionCalls.includes("remove"), "恢复默认应撤销权限");
+
+  const b = setupOptions({ sendGranted: true, hasPermission: true, initial: { send_message: true } });
+  await b.start();
+  b.handlers["click:all-off"]();
+  await b.ticks();
+  assert.equal(b.store.toolSwitches.send_message, false);
+  assert.ok(b.permissionCalls.includes("remove"), "全部停用应撤销权限");
+});

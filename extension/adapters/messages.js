@@ -10,7 +10,7 @@
 // 且真机调用会退化成 "未知 op" 的 BAD_REQUEST（比 INTERNAL 更难诊断）。
 //
 // 写能力的三条硬约束（改这段代码前先读 tests/negative.test.ts）：
-//   1) 发信只有 messages.sendMessage 一条路径（messages.send 权限）；不再调 compose 发信、不支持附件；
+//   1) 发信只有 messages.sendMessage 一条路径（可选权限 messages.send，须用户在选项页授权）；不再调 compose 发信、不支持附件；
 //   2) 删信只走账户的删除设置（删信 API 的第二个参数是 options，其中带永久删除开关，本桥不传）；
 //   3) 每个写 op 都自己校验一遍参数，且一次调用最多 100 封——宿主之外也可能有调用方。
 //
@@ -765,6 +765,14 @@ TBM.messages = {
    * 返回 {delivered:"submitted"|"queued", queued_to_outbox, message_id?}。
    */
   async sendMessage(args) {
+    // messages.send 是 TB 的 OptionalOnlyPermission：未授权时 messenger.messages 上没有 sendMessage 方法。
+    // 先判存在性，否则会退化成 INTERNAL「不是函数」，模型与用户都看不出该去选项页授权。
+    if (typeof messenger.messages.sendMessage !== "function") {
+      throw TBM.error(
+        "PERMISSION_DENIED",
+        "尚未授予发信权限（messages.send）：请在 Thunderbird 扩展选项页勾选「发送邮件（直接发出）」并在弹窗中选择允许",
+      );
+    }
     const a = TBM.messages.assertSendDetails(args);
     const details = TBM.messages.buildSendDetails(a);
     let raw;

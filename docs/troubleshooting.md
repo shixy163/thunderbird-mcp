@@ -232,6 +232,9 @@ curl -s http://127.0.0.1:8765/healthz     # {"ok":true,"connected":true}
 补充语义：
 
 - **`send_message` 默认关闭**：选项页「发送」分组勾选「发送邮件（直接发出）」后，1 秒内宿主会把它加入工具列表。
+  首次勾选会弹出 Thunderbird 权限确认（`messages.send` 是可选权限，无法预授予）；如果没有弹窗或点了拒绝，
+  开关会保持关闭并显示「未授予发信权限」。调用返回 `PERMISSION_DENIED` 且提示「尚未授予发信权限（messages.send）」时，
+  重新勾选一次并在弹窗里点允许即可（也可在 `about:addons` → Thunderbird MCP Bridge → 权限里查看）。
 - 开关只影响之后的新调用，已经开始的调用会跑完。
 - `send_message` 返回 `delivered:"submitted"` 表示已交给 SMTP，`delivered:"queued"` 表示 TB 离线、信进了发件箱；
   两者都不代表对方收到。每次发送尝试在 `~/.tbmail-mcp/send-audit.log` 有一行记录（不含正文）。

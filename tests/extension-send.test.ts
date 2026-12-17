@@ -12,18 +12,22 @@ import vm from "node:vm";
 const EXT_DIR = path.resolve(import.meta.dirname, "..", "extension");
 const FILES = ["rpc.js", "adapters/messages.js"];
 
-function loadExtension(overrides: { sendMessage?: (...args: any[]) => any; tags?: () => any } = {}) {
+function loadExtension(
+  overrides: { sendMessage?: (...args: any[]) => any; tags?: () => any; missingSendMessage?: boolean } = {},
+) {
   const calls: Array<[string, any[]]> = [];
-  const messenger = {
-    messages: {
-      sendMessage: async (...args: any[]) => {
-        calls.push(["sendMessage", args]);
-        if (overrides.sendMessage) return overrides.sendMessage(...args);
-        return { mode: "sendNow", headerMessageId: "<h1@example.com>", messages: [{ id: 101 }] };
-      },
-      tags: { list: overrides.tags ?? (async () => []) },
-    },
+  const messages: any = {
+    tags: { list: overrides.tags ?? (async () => []) },
   };
+  // 真实 TB：messages.send 是可选权限，未授权时连 sendMessage 方法都不存在
+  if (!overrides.missingSendMessage) {
+    messages.sendMessage = async (...args: any[]) => {
+      calls.push(["sendMessage", args]);
+      if (overrides.sendMessage) return overrides.sendMessage(...args);
+      return { mode: "sendNow", headerMessageId: "<h1@example.com>", messages: [{ id: 101 }] };
+    };
+  }
+  const messenger = { messages };
   const sandbox: any = { messenger, console };
   vm.createContext(sandbox);
   for (const rel of FILES) {
@@ -155,4 +159,15 @@ test("TB 抛「收件人必填」→ BAD_REQUEST；其他错误原样归 INTERNA
   );
   assert.equal(other.res.ok, false);
   assert.equal(other.res.code, "INTERNAL");
+});
+
+test("未授予可选权限 messages.send（sendMessage 方法不存在）→ PERMISSION_DENIED，不误报 INTERNAL", async () => {
+  const { res, calls } = await invoke(
+    { to: ["a@example.com"], subject: "s", body: "b" },
+    { missingSendMessage: true },
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "PERMISSION_DENIED");
+  assert.match(res.message, /选项页/);
+  assert.equal(calls.length, 0);
 });

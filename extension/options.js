@@ -1,8 +1,16 @@
 /* global browser, document, TBM */
 // 选项页逻辑：每个勾选变化立刻写 browser.storage.local（不设「保存」按钮）。
 // 说明文案集中在 TOOL_META，键必须与 TBM.TOOL_NAMES 一一对应。
+//
+// 发信权限特别说明：Thunderbird 把 `messages.send` 定义成 OptionalOnlyPermission
+// （不能写进 manifest.permissions 预授予），只能在用户手势里调用
+// browser.permissions.request() 申请。所以 send_message 勾选 = 申请权限 → 授权后才写开关；
+// 取消勾选 / 全部停用 / 恢复默认 会撤销该权限。
 (function () {
   "use strict";
+
+  const SEND_TOOL = "send_message";
+  const SEND_PERMISSION = "messages.send";
 
   const TOOL_META = {
     search_messages: {
@@ -58,6 +66,13 @@
     return Array.from(document.querySelectorAll(sel));
   }
 
+  function showPermHint(text) {
+    const el = document.getElementById("send-perm-hint");
+    if (!el) return;
+    el.textContent = text || "";
+    el.hidden = !text;
+  }
+
   function fillMeta() {
     for (const name of Object.keys(TOOL_META)) {
       const meta = TOOL_META[name];
@@ -68,6 +83,42 @@
     }
   }
 
+  async function hasSendPermission() {
+    if (!browser.permissions || typeof browser.permissions.contains !== "function") return false;
+    try {
+      return (await browser.permissions.contains({ permissions: [SEND_PERMISSION] })) === true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 申请发信权限。必须在用户手势（click/change）里**同步**调用，不能先 await 别的。
+   */
+  function requestSendPermission() {
+    if (!browser.permissions || typeof browser.permissions.request !== "function") {
+      return Promise.resolve(false);
+    }
+    try {
+      return Promise.resolve(browser.permissions.request({ permissions: [SEND_PERMISSION] }))
+        .then((granted) => granted === true)
+        .catch(() => false);
+    } catch (e) {
+      return Promise.resolve(false);
+    }
+  }
+
+  function removeSendPermission() {
+    if (!browser.permissions || typeof browser.permissions.remove !== "function") {
+      return Promise.resolve(false);
+    }
+    try {
+      return Promise.resolve(browser.permissions.remove({ permissions: [SEND_PERMISSION] })).catch(() => false);
+    } catch (e) {
+      return Promise.resolve(false);
+    }
+  }
+
   async function render(tools) {
     for (const cb of qsa("input[data-tool]")) {
       cb.checked = tools[cb.getAttribute("data-tool")] === true;
@@ -75,25 +126,67 @@
   }
 
   async function refresh() {
-    await render(await TBM.storage.read());
+    const tools = await TBM.storage.read();
+    // 对齐可选权限：旧数据/外部撤销时，开关不得停在「开着但没权限」。
+    if (tools[SEND_TOOL] === true && !(await hasSendPermission())) {
+      tools[SEND_TOOL] = false;
+      await TBM.storage.setToolSwitch(SEND_TOOL, false).catch(() => {});
+    }
+    await render(tools);
   }
 
   function bind() {
     for (const cb of qsa("input[data-tool]")) {
       cb.addEventListener("change", () => {
         const name = cb.getAttribute("data-tool");
+        if (name === SEND_TOOL) {
+          if (cb.checked) {
+            // 先同步发起权限申请（用户手势），授权后才写开关
+            requestSendPermission().then((granted) => {
+              if (!granted) {
+                cb.checked = false;
+                showPermHint("未授予发信权限，发送邮件保持关闭。");
+                return TBM.storage.setToolSwitch(SEND_TOOL, false);
+              }
+              showPermHint("");
+              return TBM.storage.setToolSwitch(SEND_TOOL, true);
+            }).catch(() => refresh());
+            return;
+          }
+          showPermHint("");
+          Promise.resolve(TBM.storage.setToolSwitch(SEND_TOOL, false))
+            .then(() => removeSendPermission())
+            .catch(() => refresh());
+          return;
+        }
         Promise.resolve(TBM.storage.setToolSwitch(name, cb.checked)).catch(() => refresh());
       });
     }
-    document
-      .getElementById("btn-all-on")
-      .addEventListener("click", () => TBM.storage.setAll(true).then(render));
-    document
-      .getElementById("btn-all-off")
-      .addEventListener("click", () => TBM.storage.setAll(false).then(render));
-    document
-      .getElementById("btn-reset")
-      .addEventListener("click", () => TBM.storage.resetDefaults().then(render));
+    document.getElementById("btn-all-on").addEventListener("click", () => {
+      // 同样先同步申请权限：授权 → 全部启用；拒绝 → 其余 10 个启用，send_message 保持关闭
+      requestSendPermission().then((granted) => {
+        if (granted) {
+          showPermHint("");
+          return TBM.storage.setAll(true).then(render);
+        }
+        showPermHint("未授予发信权限：已启用其余 10 个工具，发送邮件保持关闭。");
+        return TBM.storage.resetDefaults().then(render);
+      }).catch(() => refresh());
+    });
+    document.getElementById("btn-all-off").addEventListener("click", () => {
+      showPermHint("");
+      Promise.resolve(TBM.storage.setAll(false))
+        .then(render)
+        .then(() => removeSendPermission())
+        .catch(() => refresh());
+    });
+    document.getElementById("btn-reset").addEventListener("click", () => {
+      showPermHint("");
+      Promise.resolve(TBM.storage.resetDefaults())
+        .then(render)
+        .then(() => removeSendPermission())
+        .catch(() => refresh());
+    });
   }
 
   async function showStatus() {
