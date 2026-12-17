@@ -1,10 +1,15 @@
 # Thunderbird MCP 服务
 
-让 AI 客户端（pi 等）**直接操作你本机的 Thunderbird 邮箱**：搜索、读信、取附件、查通讯录，以及建草稿、移动、标记已读、打标签、删除。
+让 AI 客户端（pi 等）**直接操作你本机的 Thunderbird 邮箱**：搜索、读信、取附件、查通讯录，以及建草稿、移动、标记已读、打标签、删除，和直接发信。
 
-> **本服务不能发信。** 扩展不申请 `messages.send` / `compose.send` 权限，工具列表里没有 `send_message`；
-> 唯一的写"信"能力是 `create_draft`（静默建草稿，发送必须你自己在 Thunderbird 里点）。
+> **发信默认关闭。** `send_message` 工具默认不注册（`tools/list` 只有 10 个工具）；
+> 只有你在 Thunderbird「附加组件和主题 → Thunderbird MCP Bridge → 选项」里**手动勾选**「发送邮件」后，
+> 宿主才会在 1 秒内把它加入工具列表（并向已连上的客户端发 `list_changed`）。
+> 扩展**没有任何让 AI 改开关的工具**，也不提供任何 `setting/toggle/switch/enable/disable` 类工具，
+> 所以 AI 不能给自己解锁发信能力。发信走 `messages.sendMessage`（不申请 `compose.send`）。
 > 删除也永远不传 `deletePermanently`，走账户的删除设置（多数账户 = 进回收站，可恢复）。
+>
+> 其它 10 个工具也可以在选项页逐个停用；停用后模型看不到也调不到（调用会返回 `TOOL_DISABLED`）。
 
 ## 架构
 
@@ -17,9 +22,9 @@
 ┌───────────▼────────────────────┐        ┌──────────────────────────────┐
 │ 宿主进程 dist/bridge.cjs (node) │◄──────►│ Thunderbird 159              │
 │ 由 Thunderbird 通过 .cmd 拉起    │ native │  └─ 扩展 tbmail-mcp@local    │
-│ · MCP server（10 个工具）        │ 帧协议 │      └─ messenger.* API      │
+│ · MCP server（按开关 1–11 个工具）│ 帧协议 │      └─ messenger.* API      │
 │ · HTTP 127.0.0.1:8765           │ stdin/ │         读信/草稿/移动/标签   │
-│ · token 鉴权、文件日志           │ stdout │                              │
+│ · token 鉴权、文件日志           │ stdout │         发信 + 选项页开关     │
 └─────────────────────────────────┘        └──────────────────────────────┘
 ```
 
@@ -32,24 +37,42 @@
 （对客户端是 stdio MCP server，对宿主是 streamable HTTP client），
 仍然不影响上面这条生命周期规则——宿主退化时它会立刻报错退出。详见 [docs/mcp-clients.md](docs/mcp-clients.md) §6。
 
-## 工具（10 个）
+## 工具（11 个，可在选项页逐个开关）
 
-| 工具 | 读/写 | 作用 |
-|---|---|---|
-| `list_folders` | 读 | 列出所有账户及文件夹树（含未读数、总数） |
-| `search_messages` | 读 | 按发件人/主题/正文/时间/文件夹/未读/附件/标签检索，返回摘要；支持 `offset` 翻页 |
-| `get_message` | 读 | 单封正文（HTML 自动转纯文本）+ 附件清单（仅元信息） |
-| `get_attachment` | 读（写盘） | 把附件存到 `~/Downloads/tbmail-mcp`，返回路径/字节数/sha256；同名不覆盖 |
-| `search_addressbook` | 读 | 本地通讯录模糊搜索（不含 LDAP/CardDAV） |
-| `create_draft` | 写 | 静默建草稿，**不发送、不弹窗** |
-| `move_message` | 写 | 移动到指定文件夹（回包 `moved` 是**请求数**，TB 会静默跳过已在目标的邮件） |
-| `mark_read` | 写 | 标记已读/未读（逐封更新，部分失败见 `failed`） |
-| `set_tags` | 写 | **替换**标签（可用名称或 key），未知标签列在 `unknown_tags` |
-| `delete_message` | 写 | 按账户删除设置删除（通常进回收站），`deleted` 同样是**请求数** |
+| 工具 | 读/写 | 默认 | 作用 |
+|---|---|---|---|
+| `list_folders` | 读 | 开 | 列出所有账户及文件夹树（含未读数、总数） |
+| `search_messages` | 读 | 开 | 按发件人/主题/正文/时间/文件夹/未读/附件/标签检索，返回摘要；支持 `offset` 翻页 |
+| `get_message` | 读 | 开 | 单封正文（HTML 自动转纯文本）+ 附件清单（仅元信息） |
+| `get_attachment` | 读（写盘） | 开 | 把附件存到 `~/Downloads/tbmail-mcp`，返回路径/字节数/sha256；同名不覆盖 |
+| `search_addressbook` | 读 | 开 | 本地通讯录模糊搜索（不含 LDAP/CardDAV） |
+| `create_draft` | 写 | 开 | 静默建草稿，**不发送、不弹窗** |
+| `move_message` | 写 | 开 | 移动到指定文件夹（回包 `moved` 是**请求数**，TB 会静默跳过已在目标的邮件） |
+| `mark_read` | 写 | 开 | 标记已读/未读（逐封更新，部分失败见 `failed`） |
+| `set_tags` | 写 | 开 | **替换**标签（可用名称或 key），未知标签列在 `unknown_tags` |
+| `delete_message` | 写 | 开 | 按账户删除设置删除（通常进回收站），`deleted` 同样是**请求数** |
+| `send_message` | 写（发送） | **关** | 直接发出邮件，不弹撰写窗、不经过草稿箱；成功只表示「已提交发送」，不保证对方收到 |
 
 返回统一为 `{ok:true, ...}` 或 `{ok:false, code, message, retryable?}`；
 错误码：`THUNDERBIRD_NOT_CONNECTED`、`THUNDERBIRD_TIMEOUT`、`FOLDER_NOT_FOUND`、`MESSAGE_NOT_FOUND`、
-`UNKNOWN_TAG`、`PERMISSION_DENIED`、`ATTACHMENT_TOO_LARGE`、`BAD_REQUEST`、`INTERNAL`。
+`UNKNOWN_TAG`、`PERMISSION_DENIED`、`ATTACHMENT_TOO_LARGE`、`BAD_REQUEST`、`TOOL_DISABLED`、`INTERNAL`。
+
+### 发信语义（`send_message`）
+
+- 参数：`to`（必填，数组）、`cc` / `bcc`（可选）、`subject`、`body`（必须字符串）、`is_html`（默认 `false`）。收件人总数上限 100。
+- 返回：`{ok:true, delivered:"submitted"|"queued", queued_to_outbox:boolean, message_id?}`。
+  - `submitted` = 已交给 SMTP 流程；`queued` = Thunderbird 当前离线，信进了发件箱，上线后自动发。
+  - **两者都不代表对方已收到**（退信本服务看不到）。
+- 每次成功/失败尝试都会追加一行审计到 `~/.tbmail-mcp/send-audit.log`（时间、收件人数、主题（压缩换行）、正文字符数、结果）；**不记正文内容**。
+- 换行会被写入主题、`body` 不是字符串等非法输入直接返回 `BAD_REQUEST`，不发半截。
+
+### 工具开关（选项页）
+
+- 入口：Thunderbird「附加组件和主题」→ Thunderbird MCP Bridge → **选项**（`extension/options.html`，纯静态页，无需保存，勾选即生效）。
+- 页面顶部显示 `MCP 宿主：已连接（v0.1.0）` / `未连接（Thunderbird 未运行？）`；提供「全部启用 / 全部停用 / 恢复默认（10 开 1 关）」三个按钮。
+- 状态唯一真相在扩展 `browser.storage.local` 的 `toolSwitches`；选项页 ↔ background ↔ 宿主三方同步（写库触发的 storage 事件广播 + 宿主监听 `settings.changed` 后向客户端发 `tools/list_changed`）。
+- 开关**只影响之后的新调用**：正在执行的那次让它跑完。
+- 宿主对尚未收到开关状态的客户端采取 fail-closed：除 `send_message` 外只暴露其余 10 个工具；开关未就绪期间拒绝任何调用。
 
 > **邮件 `id` 的类型**：具体类型由 Thunderbird 决定，不由本桥决定（本机 TB 159 实测是 **number**，
 > 也有账户/版本给字符串）。请把工具返回的 `messages[].id` **原样**传回
@@ -99,7 +122,7 @@ OK   扩展版本与仓库一致                      — v0.1.0
 ```bash
 pi mcp add thunderbird --url http://127.0.0.1:8765/mcp \
   --header "Authorization=!cat C:/Users/<你>/.tbmail-mcp/token"
-pi mcp list        # 应显示 thunderbird connected，10 个工具
+pi mcp list        # 应显示 thunderbird connected，11 个工具（send_message 默认关，所以实际暴露 10 个）
 ```
 
 token 文件内容已含 `Bearer ` 前缀，所以整个文件就是 `Authorization` 的值。
@@ -130,7 +153,7 @@ token 文件内容已含 `Bearer ` 前缀，所以整个文件就是 `Authorizat
 |---|---|
 | `npm run pack` | 打包 `dist/bridge.mjs` + `dist/bridge.cjs` + `dist/stdio.cjs` + `dist/tbmail-mcp.xpi` |
 | `npm run stdio` | 跑 stdio 入口源码版（给只支持 stdio 的客户端用，也可手动调试） |
-| `npm run xpi` | 只重打扩展包（改 `extension/` 后） |
+| `npm run xpi` | 只重打扩展包（改 `extension/` 后；`extension/` 含 `options.html/js/css` 与 `storage.js`） |
 | `npm run install-bridge` | 安装/重装宿主（写注册表；可加 `--sideload`、`--dry-run`） |
 | `npm run check` | 全链路体检，逐项 OK/FAIL |
 | `npm run uninstall-bridge -- --dry-run` | 列出卸载会删什么（`--purge` 连 token/日志一起删；注册表值不属于本安装时默认不删，`--force` 才删） |

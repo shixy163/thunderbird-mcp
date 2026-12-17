@@ -196,7 +196,8 @@ curl -s http://127.0.0.1:8765/healthz     # {"ok":true,"connected":true}
 | `UNKNOWN_TAG` | 标签名不存在，或大小写/同名歧义 | 工具回包里会带可用标签；用 `key` 或精确名称 |
 | `PERMISSION_DENIED` | token 文件不可读/非法；TB 拒绝该操作（如只读文件夹） | 见第 2 节；或换目标文件夹 |
 | `ATTACHMENT_TOO_LARGE` | 单附件 > 50MB | 在 TB 里另存，或让发件人用链接 |
-| `BAD_REQUEST` | 入参非法（`ids` 超 100、`limit` 越界、`tags` 空数组等） | 按 message 修正入参 |
+| `BAD_REQUEST` | 入参非法（`ids` 超 100、`limit` 越界、`tags` 空数组、发信主题含换行或 `body` 非字符串等） | 按 message 修正入参 |
+| `TOOL_DISABLED` | 该工具在扩展选项页被停用，或宿主还没拿到开关状态（fail-closed） | 见第 9 节；`retryable:false`，不要重试 |
 | `INTERNAL` | 扩展契约异常/未预期错误 | 看 `bridge.log` 与 TB 控制台；可重启 TB |
 
 ---
@@ -209,3 +210,28 @@ curl -s http://127.0.0.1:8765/healthz     # {"ok":true,"connected":true}
 | 仓库搬到别的盘 | `.cmd` 里的 bundle 绝对路径失效 | `npm run pack` + `npm run install-bridge` |
 | 装了别的 Thunderbird 版本（profile 路径变了） | 安装器当时挑的 profile 不再被使用 | 重跑安装器（会重新挑 profile），再 `npm run check -- --profile <目录>` 核对 |
 | 安全软件拦了注册表写入 | 安装器 `reg add` 报错、`check` 的注册表项 FAIL | 放行后重跑，或以普通用户（非管理员）重跑 |
+
+---
+
+## 9. 工具调用返回 `TOOL_DISABLED` / 选项页开关
+
+`TOOL_DISABLED`（`retryable:false`）表示这次调用被宿主拦下了：该工具在扩展选项页没有勾选，
+或宿主尚未收到扩展的开关状态（fail-closed：此时除 `send_message` 外的 10 个工具按开启对待，但任何调用都被拒绝）。
+
+排查顺序：
+
+1. Thunderbird「附加组件和主题」→ Thunderbird MCP Bridge → **选项**，确认对应工具的勾选框是勾上的。
+2. 若刚打开选项页或刚重启 TB，看选项页顶部状态：
+   - `MCP 宿主：已连接（v0.1.0）`：扩展与宿主已通信；等 1 秒后让 AI 客户端重新列出工具。
+   - `MCP 宿主：未连接（Thunderbird 未运行？）`：宿主没起来或管道没通，回到第 1 节逐环排查。
+3. 客户端需支持 `notifications/tools/list_changed`：支持者在开关变化后自动刷新工具列表；
+   不支持的客户端可能需要**重连/重启 MCP 客户端**才能看到新开关。直接调用已停用的工具仍返回 `TOOL_DISABLED`。
+4. 确认是否只是开关未同步：宿主在 `hello` 后主动拉取 `settings.get`，若扩展未回包（旧版本扩展），
+   日志 `~/.tbmail-mcp/bridge.log` 会有相关告警；重装扩展（`npm run xpi` 或 `--sideload`）并重启 TB。
+
+补充语义：
+
+- **`send_message` 默认关闭**：选项页「发送」分组勾选「发送邮件（直接发出）」后，1 秒内宿主会把它加入工具列表。
+- 开关只影响之后的新调用，已经开始的调用会跑完。
+- `send_message` 返回 `delivered:"submitted"` 表示已交给 SMTP，`delivered:"queued"` 表示 TB 离线、信进了发件箱；
+  两者都不代表对方收到。每次发送尝试在 `~/.tbmail-mcp/send-audit.log` 有一行记录（不含正文）。

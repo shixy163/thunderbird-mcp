@@ -177,7 +177,7 @@ npm run stdio          # 直接跑源码版，手打 JSON-RPC 行（或直接用
 
 ## 8. 能力边界（对所有客户端一致）
 
-- 10 个工具：读（`list_folders`/`search_messages`/`get_message`/`get_attachment`/`search_addressbook`）+ 写（`create_draft`/`move_message`/`mark_read`/`set_tags`/`delete_message`）
-- **没有 `send_message`**：只能建草稿，发送必须人工在 Thunderbird 里点
+- 11 个工具：读（`list_folders`/`search_messages`/`get_message`/`get_attachment`/`search_addressbook`）+ 写（`create_draft`/`move_message`/`mark_read`/`set_tags`/`delete_message`）+ 发送（`send_message`）
+- **`send_message` 默认关闭**：需在 Thunderbird 扩展选项页手动勾选后才会出现在 `tools/list`；任何工具都不能修改开关。停用的工具调用时返回 `TOOL_DISABLED`（`retryable:false`）
 - `delete_message` 走账户删除设置（通常进回收站，IMAP 设「立即删除」时不进）
 - 邮件 `id` 的类型由 TB 决定（本机实测 **number**），工具返回什么就原样传回，不要自己 `String()` 转换

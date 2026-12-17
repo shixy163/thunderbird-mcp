@@ -140,6 +140,20 @@ node scripts/install.mjs --sideload
 改完 `extension/` 的代码必须重新侧载或重装 xpi，否则 TB 里跑的还是旧版本
 （`npm run check` 的「扩展版本与仓库一致」就是抓这个）。MV2 后台脚本只在 TB 启动时读盘，**必须重启 TB**。
 
+### 工具开关与发信（选项页）
+
+装好扩展后，在 Thunderbird「附加组件和主题」→ Thunderbird MCP Bridge → **选项** 打开选项页：
+
+- 11 个工具按「读 / 写 / 发送」分组，逐项勾选即生效（无需保存）。
+- **`send_message` 默认关闭**，必须在选项页手动勾选「发送邮件」后才会出现在 AI 的工具列表里；
+  AI 侧没有任何工具能改这些开关。
+- 顶部显示 `MCP 宿主：已连接（v0.1.0）` 或 `未连接（Thunderbird 未运行？）`，用于快速判断扩展是否连上宿主。
+- 三个总按钮：「全部启用」「全部停用」「恢复默认（10 开 1 关）」。
+- 开关状态存在扩展的 `browser.storage.local`（键 `toolSwitches`）；改了开关不需要重启 TB，
+  宿主会收到 `settings.changed` 通知并向已连上的 MCP 客户端发 `tools/list_changed`。
+- 选项页依赖的脚本是 `extension/storage.js`（已加进 `manifest.json` background 脚本列表与 `background.scripts`），
+  选项页为纯静态页 `extension/options.html`（无构建、无内联脚本）。
+
 ## 4. 接到 pi
 
 ```bash
@@ -160,7 +174,7 @@ pi mcp list
     "thunderbird": {
       "url": "http://127.0.0.1:8765/mcp",
       "headers": { "Authorization": "!cat C:/Users/<你>/.tbmail-mcp/token" },
-      "description": "本机 Thunderbird 邮件（只读检索 + 草稿/移动/标签/删除，不能发信）"
+      "description": "本机 Thunderbird 邮件（只读检索 + 草稿/移动/标签/删除 + 可选发信 send_message）"
     }
   }
 }
@@ -170,7 +184,7 @@ pi mcp list
 
 ```bash
 npm run check       # 全链路逐项 OK/FAIL
-pi mcp list         # 应显示 10 个工具且 connected
+pi mcp list         # 应显示 11 个工具且 connected（send_message 默认关闭，实际暴露 10 个）
 ```
 
 ## 5. 日常维护
