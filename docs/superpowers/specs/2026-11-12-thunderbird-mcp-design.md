@@ -13,12 +13,14 @@
 
 1. 在 Thunderbird **启动后自动**对外提供一个 MCP 服务，AI 客户端可搜索、读取、归类邮件与通讯录。
 2. 写操作第一版只做**草稿**（不直接发信），另加移动、标记已读、打标签、删除（进回收站）。
+   *2026-12-17 更新：发信（`send_message`）与逐工具开关已由 `2026-12-17-tool-switches-and-send-design.md` 纳入。*
 3. 安装一次后，日常零手工操作：开 TB → MCP 可用；关 TB → MCP 消失。
 4. 全部实现可被脚本化验证（单测 + 契约测试 + 真机冒烟）。
 
 ### 非目标（YAGNI，明确排除）
 
 - 不发信（`send_message` 第一版不暴露）。后续升级路径见 §10。
+  *2026-12-17 起：`send_message` 已实现，默认禁用，经选项页开启（见 `2026-12-17-tool-switches-and-send-design.md`）。*
 - 不做远程访问（只绑 `127.0.0.1`）。
 - 不直读 `global-messages-db.sqlite` / mbox 文件，不写任何 Thunderbird 数据文件。
 - 不做日历、OpenPGP 签名/加密、多账户切换 UI。
@@ -130,6 +132,7 @@ Thunderbird 159（常开）
 ```
 
 - `messages.save` 是 `messages.saveMessage` 所需权限（**不**申请 `messages.send`）。
+  *2026-12-17 起：manifest 新增 `messages.send` 与 `storage` 权限，见 `2026-12-17-tool-switches-and-send-design.md`。*
 - 已核对：`messages.saveMessage` = 静默存草稿，不弹撰写窗口；`messages.sendMessage` = 静默发信（v1 不申请权限，从机制上禁止发信）。
 
 ### 5.3 native 清单与注册
@@ -174,7 +177,7 @@ Thunderbird 159（常开）
 | `set_tags` | `ids[]`(≤100), `tags[]` | `{ok, updated: n, applied_tags[], unknown_tags[], partial?, failed[]?}` — `updated` 是**实际成功数**；`applied_tags` 是名字→tag key 解析后的实际值<br>*2026-11-13 按真机实测回填：新增 `applied_tags`/`partial`/`failed[]`，`updated` 为实际成功数。* | `messages.update({tags})`，先 `messages.tags.list` 校验 |
 | `delete_message` | `ids[]`(≤100) | `{ok, requested, deleted, deletion:"account_default", note?}` — `requested`/`deleted` **都是请求数**；**不是** `moved_to_trash:true`：不传 options 时走账户删除设置，IMAP「立即删除」不进回收站<br>*2026-11-13 按真机实测回填：`moved_to_trash` 删除，改 `deletion:"account_default"` + `note`。* | `messages.delete`（不传 options/`deletePermanently`） |
 
-**明确不存在**：`send_message`、`delete_permanently`、任何写文件到 TB 目录的工具。验收时断言 `tools/list` 中不出现。
+**明确不存在**：`send_message`（*2026-12-17 起存在，但默认禁用，见 `2026-12-17-tool-switches-and-send-design.md`*）、`delete_permanently`、任何写文件到 TB 目录的工具。验收时断言 `tools/list` 中不出现。
 
 ### 6.1 已核对后**主动删掉**的两项（避免设计里藏假 API）
 
@@ -246,12 +249,7 @@ native messaging 每帧 = 4 字节小端长度 + UTF-8 JSON。
 
 ## 10. 后续升级到 C 档（直发）的路径
 
-纯增量，不改架构：
-
-1. manifest 加 `messages.send`（或 `compose.send`）。
-2. 桥侧新增 `send_message` 工具；**默认拒绝**，需环境变量 `TBMAIL_ALLOW_SEND=1` 才注册该工具。
-3. 保留 `messages.sendMessage` 静默发送能力，同时保留"先建草稿"作为默认建议路径。
-4. 加审计：发送操作单独写入 `%APPDATA%\tbmail-mcp\send-audit.log`（收件人 + subject hash，不记正文）。
+*2026-12-17：已实现，最终方案与原始草案不同（默认开关改由扩展选项页控制、审计记 subject 不记正文、审计日志在 `~/.tbmail-mcp/send-audit.log`），以 `2026-12-17-tool-switches-and-send-design.md` 为准。*
 
 ---
 
