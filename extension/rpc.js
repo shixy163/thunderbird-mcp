@@ -4,7 +4,7 @@
 var TBM = globalThis.TBM || (globalThis.TBM = {});
 
 // 与宿主 src/protocol/errors.ts 的 ERROR_CODES 严格一致。
-// 扩展只允许回这 9 个码，其它（含 adapter 自己乱写的）一律降级为 INTERNAL。
+// 扩展只允许回这 10 个码，其它（含 adapter 自己乱写的）一律降级为 INTERNAL。
 TBM.ERROR_CODES = [
   "THUNDERBIRD_NOT_CONNECTED",
   "THUNDERBIRD_TIMEOUT",
@@ -14,6 +14,7 @@ TBM.ERROR_CODES = [
   "PERMISSION_DENIED",
   "ATTACHMENT_TOO_LARGE",
   "BAD_REQUEST",
+  "TOOL_DISABLED",
   "INTERNAL",
 ];
 

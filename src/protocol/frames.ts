@@ -6,7 +6,9 @@ export type Frame =
   | { t: "res"; id: string; ok: false; code: string; message: string }
   | { t: "ping" }
   | { t: "pong" }
-  | { t: "hello"; version: number; extensionVersion: string };
+  | { t: "hello"; version: number; extensionVersion: string }
+  // 扩展 → 宿主单向通知（如 settings.changed）；不参与请求/响应配对
+  | { t: "notify"; event: string; data: unknown };
 
 export function encodeFrame(f: Frame): Buffer {
   const payload = Buffer.from(JSON.stringify(f), "utf8");

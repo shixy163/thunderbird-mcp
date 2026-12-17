@@ -19,6 +19,8 @@ export const ALLOWED_OPS: ReadonlySet<string> = new Set([
   "folders.resolve",
   "contacts.quickSearch",
   "contacts.get",
+  "messages.sendMessage",
+  "settings.get",
 ]);
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };

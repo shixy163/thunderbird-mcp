@@ -7,6 +7,7 @@ export const ERROR_CODES = [
   "PERMISSION_DENIED",
   "ATTACHMENT_TOO_LARGE",
   "BAD_REQUEST",
+  "TOOL_DISABLED",
   "INTERNAL",
 ] as const;
 

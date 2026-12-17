@@ -30,7 +30,7 @@ test("未连接时立即抛 THUNDERBIRD_NOT_CONNECTED 且不发帧", async () =>
 
 test("白名单外的 op 抛 BAD_REQUEST 且不发送", async () => {
   const { rpc, sent } = harness();
-  await assert.rejects(() => rpc.request("messages.sendMessage", {}), (e: any) => e.code === "BAD_REQUEST");
+  await assert.rejects(() => rpc.request("compose.send", {}), (e: any) => e.code === "BAD_REQUEST");
   assert.equal(sent.length, 0);
 });
 
