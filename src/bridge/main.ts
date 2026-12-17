@@ -6,6 +6,7 @@ import { BridgeError } from "../protocol/errors.ts";
 import { DEFAULT_TOKEN_FILE, readToken } from "./token.ts";
 import { FileLogger } from "./log.ts";
 import { createBridgeServer } from "./server.ts";
+import { loadSettings, ToolSwitches, TOOL_NAMES } from "./settings.ts";
 import { startHttp, type HttpHandle } from "./http.ts";
 
 /**
@@ -58,6 +59,8 @@ if (argErrors.length > 0) {
   process.exit(1);
 }
 const rpc = new RpcClient((f) => writeOut(f));
+/** 工具开关：唯一真相源在扩展 storage.local；这里只是只读快照，未加载前 fail-closed。 */
+const switches = new ToolSwitches();
 
 let heartbeat: NodeJS.Timeout | undefined;
 let http: HttpHandle | undefined;
@@ -87,6 +90,17 @@ process.stdin.on("data", (chunk: Buffer) => {
     if (f.t === "hello") {
       rpc.setConnected(true);
       logger.info(`extension connected v${f.extensionVersion}`);
+      // 每次 hello（含重连）都重拉一次全量开关快照
+      void loadSettings(rpc, switches, logger);
+    } else if (f.t === "notify") {
+      if (f.event === "settings.changed") {
+        const r = switches.apply(f.data);
+        if (!r.accepted) {
+          logger.warn("settings.changed 形态非法，已忽略");
+        } else {
+          logger.info(`settings updated: enabled=${TOOL_NAMES.filter((n) => switches.isEnabled(n)).length}/${TOOL_NAMES.length}`);
+        }
+      }
     } else if (f.t === "ping") {
       writeOut({ t: "pong" });
     } else if (f.t === "pong") {
@@ -127,7 +141,7 @@ const token = loadToken(tokenFile);
 try {
   // 每个会话一个 McpServer 实例（单 transport = 单会话会让客户端重连直接 400）。
   http = await startHttp({
-    createServer: () => createBridgeServer({ rpc }),
+    createServer: () => createBridgeServer({ rpc, switches }),
     rpc,
     token,
     port,

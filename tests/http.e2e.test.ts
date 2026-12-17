@@ -12,8 +12,11 @@ import { BridgeError } from "../src/protocol/errors.ts";
 import { RpcClient } from "../src/protocol/rpc.ts";
 import { FileLogger } from "../src/bridge/log.ts";
 import { createBridgeServer } from "../src/bridge/server.ts";
+import { DEFAULT_SWITCHES, TOOL_NAMES } from "../src/bridge/settings.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
+/** 假扩展的默认开关快照应答（10 开 1 关）。 */
+const SETTINGS_DATA = { tools: { ...DEFAULT_SWITCHES } };
 
 /** 与 token.ts 的 TOKEN_PATTERN 一致：32 字节 base64url。 */
 const TOKEN = crypto.randomBytes(32).toString("base64url");
@@ -240,7 +243,8 @@ test("模拟扩展回包：tools/list 暴露三个读工具，tools/call 走通 
     for (const f of dec.push(chunk)) {
       seen.push(f);
       if (f.t === "req") {
-        b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data: [{ id: "acc1", name: "测试账户", folders: [] }] }));
+        const data = f.op === "settings.get" ? SETTINGS_DATA : [{ id: "acc1", name: "测试账户", folders: [] }];
+        b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data }));
       }
     }
   });
@@ -269,7 +273,9 @@ test("模拟扩展回包：tools/list 暴露三个读工具，tools/call 走通 
   assert.equal(payload.ok, true);
   assert.deepEqual(payload.accounts, [{ id: "acc1", name: "测试账户", folders: [] }]);
 
-  const reqs = seen.filter((f): f is Extract<Frame, { t: "req" }> => f.t === "req");
+  const reqs = seen.filter(
+    (f): f is Extract<Frame, { t: "req" }> => f.t === "req" && f.op !== "settings.get",
+  );
   assert.ok(reqs.length > 0, "扩展侧应收到 req 帧");
   assert.equal(reqs[0].op, "accounts.list", `应走 accounts.list，实际 ${reqs[0].op}`);
 });
@@ -286,7 +292,9 @@ test("MCP 线路上 search_messages / get_message 的入参与回包契约（模
       seen.push(f);
       if (f.t !== "req") continue;
       let data: unknown = null;
-      if (f.op === "messages.query") {
+      if (f.op === "settings.get") {
+        data = SETTINGS_DATA;
+      } else if (f.op === "messages.query") {
         data = {
           listId: null,
           messages: [
@@ -389,7 +397,9 @@ test("MCP 线路：number 形式 id 能搜到、能读出、能回传（真机 T
       seen.push(f);
       if (f.t !== "req") continue;
       let data: unknown = [];
-      if (f.op === "messages.query") {
+      if (f.op === "settings.get") {
+        data = SETTINGS_DATA;
+      } else if (f.op === "messages.query") {
         data = {
           listId: null,
           messages: [{ id: 1, subject: "s1", author: "a <a@b.c>", date: "2026-01-01T00:00:00.000Z", folder: { path: "/INBOX" } }],
@@ -480,9 +490,10 @@ test("扩展未连接时 tools/call 返回业务错误而不是崩溃", async (t
   );
   assert.equal(call.status, 200);
   const payload = toolPayload(parseRpc(await call.text()));
+  // 扩展从未 hello → 开关快照未加载 → fail-closed：一律 TOOL_DISABLED，不会触达扩展
   assert.equal(payload.ok, false);
-  assert.equal(payload.code, "THUNDERBIRD_NOT_CONNECTED");
-  assert.equal(payload.retryable, true);
+  assert.equal(payload.code, "TOOL_DISABLED");
+  assert.equal(payload.retryable, false);
 });
 
 test("只监听 127.0.0.1：本机非回环地址连不上", async (t) => {
@@ -645,13 +656,28 @@ test("会话隔离：新会话建立后，旧 session id 仍可调 tools/list", 
   t.after(() => stopBridge(b));
   const port = await b.port;
 
+  const dec = new FrameDecoder();
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      if (f.t === "req" && f.op === "settings.get") {
+        b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data: SETTINGS_DATA }));
+      }
+    }
+  });
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+
   const sid1 = await handshake(port);
   const sid2 = await handshake(port);
   assert.notEqual(sid1, sid2, "两个会话应是独立实例");
 
-  const list = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid1 });
-  assert.equal(list.status, 200, "旧会话在新会话建立后不得被踢掉");
-  const names = (parseRpc(await list.text()).result?.tools ?? []).map((x: any) => x.name);
+  let names: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    const list = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid1 });
+    assert.equal(list.status, 200, "旧会话在新会话建立后不得被踢掉");
+    names = (parseRpc(await list.text()).result?.tools ?? []).map((x: any) => x.name);
+    if (names.includes("list_folders")) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert.ok(names.includes("list_folders"), `旧会话的 tools/list 应正常，实际: ${names}`);
 });
 
@@ -777,6 +803,10 @@ test("在飞长请求不被 TTL 清扫误杀（请求开始即刷新存活时间
   const dec = new FrameDecoder();
   b.child.stdout.on("data", (chunk: Buffer) => {
     for (const f of dec.push(chunk)) {
+      if (f.t === "req" && f.op === "settings.get") {
+        b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data: SETTINGS_DATA }));
+        continue;
+      }
       if (f.t !== "req" || f.op !== "messages.query") continue;
       const id = f.id;
       // 慢扩展：故意拖过 TTL 边界才回包，模拟真实的长 tools/call。
@@ -933,4 +963,67 @@ test("清扫定时器已 unref：只有它时不会阻止宿主进程退出", as
 
 test("收尾：没有残留子进程", () => {
   assert.equal(liveChildren.size, 0, `仍有残留子进程: ${liveChildren.size}`);
+});
+
+test("hello 拉取工具开关并处理 settings.changed 通知（非法通知被忽略）", async (t) => {
+  const b = bootBridge();
+  t.after(() => stopBridge(b));
+  const port = await b.port;
+
+  const dec = new FrameDecoder();
+  b.child.stdout.on("data", (chunk: Buffer) => {
+    for (const f of dec.push(chunk)) {
+      if (f.t !== "req") continue;
+      const data = f.op === "settings.get" ? SETTINGS_DATA : { listId: null, messages: [] };
+      b.child.stdin.write(encodeFrame({ t: "res", id: f.id, ok: true, data }));
+    }
+  });
+
+  b.child.stdin.write(encodeFrame({ t: "hello", version: 1, extensionVersion: "e2e" }));
+  const sid = await handshake(port);
+
+  const toolNames = async () => {
+    const res = await mcpPost(port, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { sessionId: sid });
+    const rpc = parseRpc(await res.text());
+    return (rpc.result?.tools ?? []).map((x: any) => x.name as string);
+  };
+  const waitFor = async (pred: (names: string[]) => boolean) => {
+    for (let i = 0; i < 100; i++) {
+      const names = await toolNames();
+      if (pred(names)) return names;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("tools/list 未在预期时间内收敛");
+  };
+
+  // 启动快照 = 默认 10 开 1 关：没有 send_message
+  const initial = await waitFor((n) => n.length === 10);
+  assert.equal(initial.includes("send_message"), false);
+  assert.equal(initial.includes("search_messages"), true);
+
+  // 扩展推全开 → 列表变 11
+  const allOn = Object.fromEntries(TOOL_NAMES.map((n) => [n, true]));
+  b.child.stdin.write(encodeFrame({ t: "notify", event: "settings.changed", data: { tools: allOn } }));
+  const opened = await waitFor((n) => n.length === 11);
+  assert.equal(opened.includes("send_message"), true);
+
+  // 非法通知：缺键 → 被忽略，列表保持 11
+  b.child.stdin.write(encodeFrame({ t: "notify", event: "settings.changed", data: { tools: { search_messages: false } } }));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal((await toolNames()).length, 11);
+
+  // 禁用 search_messages → 列表 10 且直接调用返回 TOOL_DISABLED
+  b.child.stdin.write(
+    encodeFrame({ t: "notify", event: "settings.changed", data: { tools: { ...allOn, search_messages: false } } }),
+  );
+  await waitFor((n) => n.length === 10 && !n.includes("search_messages"));
+
+  const call = await mcpPost(
+    port,
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "search_messages", arguments: {} } },
+    { sessionId: sid },
+  );
+  const callRpc = parseRpc(await call.text());
+  assert.equal(callRpc.result?.isError, true);
+  assert.equal(toolPayload(callRpc).code, "TOOL_DISABLED");
 });
