@@ -1,0 +1,97 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+body {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+  line-height: 1.5;
+}
+
+h1 {
+  font-size: 1.3rem;
+  margin: 0 0 4px;
+}
+
+h2 {
+  font-size: 1rem;
+  margin: 24px 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+}
+
+.status {
+  margin: 0 0 16px;
+  font-size: 0.9rem;
+  opacity: 0.85;
+}
+
+.status.on::before {
+  content: "● ";
+  color: #2e9e4f;
+}
+
+.status.off::before {
+  content: "● ";
+  color: #c0392b;
+}
+
+.bulk {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+
+.bulk button {
+  padding: 5px 14px;
+  cursor: pointer;
+}
+
+.tool {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tool:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.tool input {
+  margin-top: 3px;
+}
+
+.tool-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-name {
+  font-weight: 600;
+}
+
+.tool-desc {
+  font-size: 0.88rem;
+  opacity: 0.82;
+}
+
+.tool-danger .tool-name {
+  color: #c0392b;
+}
+
+.tool-warn {
+  font-size: 0.88rem;
+  color: #c0392b;
+  font-weight: 600;
+}
+
+footer {
+  margin-top: 24px;
+  font-size: 0.85rem;
+  opacity: 0.75;
+}

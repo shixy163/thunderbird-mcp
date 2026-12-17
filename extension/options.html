@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<!-- 工具开关选项页：纯静态，无内联脚本；读写 browser.storage.local 的唯一真相源（见 storage.js）。 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Thunderbird MCP Bridge 选项</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Thunderbird MCP Bridge · 工具开关</h1>
+      <p id="status" class="status">MCP 宿主：检测中…</p>
+    </header>
+
+    <div class="bulk">
+      <button id="btn-all-on" type="button">全部启用</button>
+      <button id="btn-all-off" type="button">全部停用</button>
+      <button id="btn-reset" type="button">恢复默认</button>
+    </div>
+
+    <section data-group="read">
+      <h2>读</h2>
+      <label class="tool"
+        ><input type="checkbox" data-tool="search_messages" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="search_messages"></span
+          ><span class="tool-desc" data-desc-for="search_messages"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="get_message" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="get_message"></span
+          ><span class="tool-desc" data-desc-for="get_message"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="get_attachment" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="get_attachment"></span
+          ><span class="tool-desc" data-desc-for="get_attachment"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="list_folders" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="list_folders"></span
+          ><span class="tool-desc" data-desc-for="list_folders"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="search_addressbook" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="search_addressbook"></span
+          ><span class="tool-desc" data-desc-for="search_addressbook"></span></span
+      ></label>
+    </section>
+
+    <section data-group="write">
+      <h2>写</h2>
+      <label class="tool"
+        ><input type="checkbox" data-tool="create_draft" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="create_draft"></span
+          ><span class="tool-desc" data-desc-for="create_draft"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="move_message" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="move_message"></span
+          ><span class="tool-desc" data-desc-for="move_message"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="mark_read" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="mark_read"></span
+          ><span class="tool-desc" data-desc-for="mark_read"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="set_tags" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="set_tags"></span
+          ><span class="tool-desc" data-desc-for="set_tags"></span></span
+      ></label>
+      <label class="tool"
+        ><input type="checkbox" data-tool="delete_message" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="delete_message"></span
+          ><span class="tool-desc" data-desc-for="delete_message"></span></span
+      ></label>
+    </section>
+
+    <section data-group="send">
+      <h2>发送</h2>
+      <label class="tool tool-danger"
+        ><input type="checkbox" data-tool="send_message" /><span class="tool-text"
+          ><span class="tool-name" data-label-for="send_message"></span
+          ><span class="tool-desc" data-desc-for="send_message"></span
+          ><span class="tool-warn">开启后 AI 可直接发出邮件</span></span
+        ></label
+      >
+    </section>
+
+    <footer>
+      <p>开关状态即时生效，无需保存；被禁用的工具不会出现在 AI 的工具列表中。</p>
+    </footer>
+
+    <script src="storage.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
