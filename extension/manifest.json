@@ -2,27 +2,38 @@
   "manifest_version": 2,
   "name": "Thunderbird MCP Bridge",
   "version": "0.1.0",
-  "description": "为本地 MCP 服务提供 Thunderbird 邮件读写能力（不含发信）",
-  "browser_specific_settings": { "gecko": { "id": "tbmail-mcp@local" } },
+  "description": "为本地 MCP 服务提供 Thunderbird 邮件读写与发送能力",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "tbmail-mcp@local"
+    }
+  },
   "permissions": [
     "nativeMessaging",
+    "storage",
     "messagesRead",
     "messagesUpdate",
     "messagesMove",
     "messagesDelete",
     "messagesTags",
     "messages.save",
+    "messages.send",
     "accountsRead",
     "addressBooks"
   ],
   "background": {
     "scripts": [
       "rpc.js",
+      "storage.js",
       "adapters/folders.js",
       "adapters/contacts.js",
       "adapters/messages.js",
       "background.js"
     ],
     "persistent": true
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
   }
 }

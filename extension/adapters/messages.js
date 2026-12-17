@@ -10,13 +10,16 @@
 // 且真机调用会退化成 "未知 op" 的 BAD_REQUEST（比 INTERNAL 更难诊断）。
 //
 // 写能力的三条硬约束（改这段代码前先读 tests/negative.test.ts）：
-//   1) 不提供任何发信路径——manifest 没申请发信权限，这里也不调发信 API；
+//   1) 发信只有 messages.sendMessage 一条路径（messages.send 权限）；不再调 compose 发信、不支持附件；
 //   2) 删信只走账户的删除设置（删信 API 的第二个参数是 options，其中带永久删除开关，本桥不传）；
 //   3) 每个写 op 都自己校验一遍参数，且一次调用最多 100 封——宿主之外也可能有调用方。
 //
 // 纪律：只做 messenger.* → DTO 的映射，不做业务判断（不排序、不摘要、不转纯文本——
 // HTML→纯文本在宿主 src/util/text.ts，好单测也好复用）。
 var TBM = globalThis.TBM || (globalThis.TBM = {});
+
+/** 单封邮件地址总数上限（to+cc+bcc），与宿主 src/tools/send.ts 一致。 */
+TBM.MAX_SEND_ADDRESSES = 100;
 
 function notImplemented(op) {
   return TBM.error("INTERNAL", `${op} 尚未实现（由后续任务补齐）`);
@@ -48,6 +51,18 @@ function toWriteError(op, e) {
   }
   if (/Folder not found|Message list .* not found/i.test(msg)) {
     return TBM.error("FOLDER_NOT_FOUND", `${op}: ${msg}`);
+  }
+  return e;
+}
+
+/** sendMessage 的失败翻译（TB 的 ext-messages.js 会给错误加 `messages.sendMessage failed:` 前缀）。 */
+function toSendError(e) {
+  const msg = String((e && e.message) || e);
+  if (/is required/i.test(msg) && /to|cc|bcc|newsgroups/i.test(msg)) {
+    return TBM.error("BAD_REQUEST", `sendMessage: 收件人不能为空: ${msg}`);
+  }
+  if (/no (identity|account)|identity.*not found|no default identity/i.test(msg)) {
+    return TBM.error("BAD_REQUEST", `sendMessage: 没有可用的发信身份（请先在 Thunderbird 配置账户）: ${msg}`);
   }
   return e;
 }
@@ -664,6 +679,114 @@ TBM.messages = {
   },
 
   /** 写操作的 id 列表护栏：非空、≤100、每项都是非空字符串或有限数字（原样返回）。 */
+  /** 邮件头字段（地址、主题）不允许出现 CR/LF：挡住头注入，也拦住把多地址塞进一个字符串。 */
+  assertHeaderValue(value, field) {
+    if (typeof value !== "string" || value.length === 0) {
+      throw TBM.error("BAD_REQUEST", `send_message: ${field} 必须是非空字符串`);
+    }
+    if (/[\r\n]/.test(value)) {
+      throw TBM.error("BAD_REQUEST", `send_message: ${field} 不能包含换行`);
+    }
+    return value;
+  },
+
+  /** 地址列表校验：数组、每项非空无换行、可选非空约束；返回副本。 */
+  assertAddressList(list, field, opts = {}) {
+    if (list == null && !opts.required) return [];
+    if (!Array.isArray(list)) {
+      throw TBM.error("BAD_REQUEST", `send_message: ${field} 必须是字符串数组`);
+    }
+    if (opts.required && list.length === 0) {
+      throw TBM.error("BAD_REQUEST", `send_message: ${field} 至少要有 1 个地址`);
+    }
+    return list.map((item) => TBM.messages.assertHeaderValue(item, `${field}[]`));
+  },
+
+  /** messages.sendMessage 的入参白名单化 + 校验（宿主之外也可能有调用方）。 */
+  assertSendDetails(details) {
+    if (!details || typeof details !== "object" || Array.isArray(details)) {
+      throw TBM.error("BAD_REQUEST", "send_message: 缺少 details");
+    }
+    const allowed = new Set(["to", "cc", "bcc", "subject", "body", "is_html"]);
+    for (const k of Object.keys(details)) {
+      if (!allowed.has(k)) {
+        throw TBM.error("BAD_REQUEST", `send_message: 不支持的字段 ${k}`);
+      }
+    }
+    const to = TBM.messages.assertAddressList(details.to, "to", { required: true });
+    const cc = TBM.messages.assertAddressList(details.cc, "cc");
+    const bcc = TBM.messages.assertAddressList(details.bcc, "bcc");
+    if (to.length + cc.length + bcc.length > TBM.MAX_SEND_ADDRESSES) {
+      throw TBM.error("BAD_REQUEST", `send_message: 收件人总数（to+cc+bcc）最多 ${TBM.MAX_SEND_ADDRESSES} 个`);
+    }
+    if (typeof details.subject !== "string") {
+      throw TBM.error("BAD_REQUEST", "send_message: 缺少 subject（可以是空串，但必须是字符串）");
+    }
+    if (/[\r\n]/.test(details.subject)) {
+      throw TBM.error("BAD_REQUEST", "send_message: subject 不能包含换行");
+    }
+    if (typeof details.body !== "string") {
+      throw TBM.error("BAD_REQUEST", "send_message: 缺少 body（必须是字符串）");
+    }
+    if (details.is_html != null && typeof details.is_html !== "boolean") {
+      throw TBM.error("BAD_REQUEST", "send_message: is_html 必须是 boolean");
+    }
+    return {
+      to,
+      cc,
+      bcc,
+      subject: details.subject,
+      body: details.body,
+      is_html: details.is_html === true,
+    };
+  },
+
+  /**
+   * 按 TB 159 的 NewMessageDetails 形状组装（Task 0 探测结论）：
+   * 纯文本走 plainTextBody + isPlainText:true；HTML 走 body + isPlainText:false。
+   */
+  buildSendDetails(a) {
+    const d = { to: a.to.slice(), subject: a.subject };
+    if (a.cc.length > 0) d.cc = a.cc.slice();
+    if (a.bcc.length > 0) d.bcc = a.bcc.slice();
+    if (a.is_html) {
+      d.body = a.body;
+      d.isPlainText = false;
+    } else {
+      d.plainTextBody = a.body;
+      d.isPlainText = true;
+    }
+    return d;
+  },
+
+  /**
+   * 直接发信（不弹撰写窗口、不经过草稿箱）。
+   * 不传 options.mode：让 TB 按在线/离线自己选（在线 sendNow、离线 sendLater 进发件箱）。
+   * 返回 {delivered:"submitted"|"queued", queued_to_outbox, message_id?}。
+   */
+  async sendMessage(args) {
+    const a = TBM.messages.assertSendDetails(args);
+    const details = TBM.messages.buildSendDetails(a);
+    let raw;
+    try {
+      raw = await messenger.messages.sendMessage(details);
+    } catch (e) {
+      throw toSendError(e);
+    }
+    const mode = raw && typeof raw.mode === "string" ? raw.mode : "";
+    if (mode !== "sendNow" && mode !== "sendLater") {
+      throw TBM.error("INTERNAL", "messages.sendMessage 未返回预期的 mode（契约已变）");
+    }
+    const queued = mode === "sendLater";
+    const out = { delivered: queued ? "queued" : "submitted", queued_to_outbox: queued };
+    let id = raw.headerMessageId;
+    if (id == null && Array.isArray(raw.messages) && raw.messages.length > 0 && raw.messages[0]) {
+      id = raw.messages[0].id;
+    }
+    if (typeof id === "string" || typeof id === "number") out.message_id = id;
+    return out;
+  },
+
   assertIds(messageIds, op) {
     if (!Array.isArray(messageIds) || messageIds.length === 0) {
       throw TBM.error("BAD_REQUEST", `${op}: messageIds 不能为空`);
@@ -694,4 +817,5 @@ Object.assign(TBM.handlers, {
   "messages.delete": (args) => TBM.messages.remove(args),
   "messages.saveMessage": (args) => TBM.messages.saveMessage(args),
   "messages.tags.list": (args) => TBM.messages.tagsList(args),
+  "messages.sendMessage": (args) => TBM.messages.sendMessage(args),
 });

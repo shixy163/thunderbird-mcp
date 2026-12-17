@@ -9,10 +9,10 @@ import { registerAllTools } from "../src/tools/index.ts";
  * 负向护栏（Task 8）：把「不能做的事」变成会红的断言。
  *
  * 三条：
- *  1) 白名单与工具集里都不存在任何发信能力——这是产品底线，不靠评审记忆；
- *  2) `tools/list` 恰好是那 10 个工具（多一个少一个都红）；
- *  3) 源码级扫描：扩展与宿主里不出现永久删除/发信调用（注释不算，
- *     因为注释正是我们写「绝不传 xxx」的地方）。
+ *  1) 发信能力只有一条口子：op 只有 messages.sendMessage，工具只有 send_message（且默认禁用）；
+ *  2) `tools/list` 恰好是那 11 个工具（多一个少一个都红）；
+ *  3) 源码级扫描：messages.sendMessage 只能出现在两个白名单文件里；`compose.send`、
+ *     `deletePermanently` 全局禁止（注释不算，因为注释正是我们写「绝不传 xxx」的地方）。
  */
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -27,6 +27,7 @@ const EXPECTED_TOOLS = [
   "move_message",
   "search_addressbook",
   "search_messages",
+  "send_message",
   "set_tags",
 ].sort();
 
@@ -45,8 +46,9 @@ function registeredToolNames(): string[] {
 
 // ---------- 白名单 ----------
 
-test("白名单不含任何发信 op", () => {
-  for (const op of ALLOWED_OPS) assert.doesNotMatch(op, /send/i, `白名单里出现了发信 op: ${op}`);
+test("白名单里含 send 的 op 只有 messages.sendMessage", () => {
+  const sendOps = [...ALLOWED_OPS].filter((op) => /send/i.test(op));
+  assert.deepEqual(sendOps, ["messages.sendMessage"]);
 });
 
 test("白名单里删信 op 只有 messages.delete，没有「永久删除」专用 op", () => {
@@ -56,21 +58,29 @@ test("白名单里删信 op 只有 messages.delete，没有「永久删除」专
 
 // ---------- 工具集 ----------
 
-test("注册的工具集恰为 10 个，且不含 send_message", () => {
+test("注册的工具集恰为 11 个，且发信工具只有 send_message", () => {
   const names = registeredToolNames();
   assert.deepEqual(names, EXPECTED_TOOLS);
-  assert.equal(names.includes("send_message"), false);
+  assert.equal(names.includes("send_message"), true);
   assert.deepEqual(
     names.filter((n) => /send|compose|reply/i.test(n)),
+    ["send_message"],
+    "除 send_message 外不得出现任何发信/撰写类工具",
+  );
+});
+
+test("工具集合里没有开关/配置类工具（AI 不能改自己的开关，ADR-0002）", () => {
+  const names = registeredToolNames();
+  assert.deepEqual(
+    names.filter((n) => /setting|toggle|switch|enable|disable/i.test(n)),
     [],
-    "任何发信/撰写类工具都不得出现",
   );
 });
 
 test("工具集护栏自己会红（自证：少一个、多一个都能被 deepEqual 抓到）", () => {
   const names = registeredToolNames();
   assert.notDeepEqual(names.slice(0, -1), EXPECTED_TOOLS);
-  assert.notDeepEqual([...names, "send_message"].sort(), EXPECTED_TOOLS);
+  assert.notDeepEqual([...names, "extra_tool"].sort(), EXPECTED_TOOLS);
 });
 
 // ---------- 源码级扫描 ----------
@@ -130,17 +140,26 @@ function maskComments(src: string): string {
  */
 const FORBIDDEN: Array<[label: string, re: RegExp]> = [
   ["永久删除选项", /\bdeletePermanently\b/],
-  ["发信 API", /\bmessages\.send(Message)?\b/],
   ["撰写发信 API", /\bcompose\.send(Message)?\b/],
 ];
 
-function scanSource(src: string): string[] {
+/** messages.sendMessage 只允许出现在白名单文件（契约白名单、扩展适配器、工具层）；其余地方出现视为绕过 send_message。 */
+const SEND_ALLOWED_FILES = new Set([
+  "extension/adapters/messages.js",
+  "src/tools/send.ts",
+  "src/protocol/rpc.ts",
+]);
+
+function scanSource(src: string, relPath = ""): string[] {
   const code = maskComments(src);
   const hits: string[] = [];
   for (const [label, re] of FORBIDDEN) {
     const m = code.match(re);
     if (m) hits.push(`${label}: ${m[0]}`);
   }
+  const sendAllowed = SEND_ALLOWED_FILES.has(relPath.replace(/\\/g, "/"));
+  const sendHits = [...code.matchAll(/\bmessages\.send(Message)?\b/g)];
+  if (!sendAllowed && sendHits.length > 0) hits.push(`发信 API: ${sendHits[0][0]}`);
   return hits;
 }
 
@@ -167,8 +186,13 @@ test("扫描器自己认得违规写法（自证，避免空转成假绿）", ()
   assert.deepEqual(scanSource('const o = { ["deletePermanently"]: true };'), [
     "永久删除选项: deletePermanently",
   ]);
-  assert.deepEqual(scanSource("await messenger.messages.sendMessage(details);"), ["发信 API: messages.sendMessage"]);
-  assert.deepEqual(scanSource("await browser.compose.send(tabId);"), ["撰写发信 API: compose.send"]);
+  assert.deepEqual(scanSource("await messenger.messages.sendMessage(details);", "extension/background.js"), [
+    "发信 API: messages.sendMessage",
+  ]);
+  assert.deepEqual(scanSource("await messenger.messages.sendMessage(details);", "extension/adapters/messages.js"), []);
+  assert.deepEqual(scanSource("await browser.compose.send(tabId);", "extension/background.js"), [
+    "撰写发信 API: compose.send",
+  ]);
   // 注释里写反例不算违规；saveMessage 不能被误判成 sendMessage
   assert.deepEqual(scanSource("// 绝不传 deletePermanently，也不调 messages.sendMessage"), []);
   assert.deepEqual(scanSource("await messenger.messages.saveMessage(details, { mode: 'draft' });"), []);
@@ -177,9 +201,10 @@ test("扫描器自己认得违规写法（自证，避免空转成假绿）", ()
 
 test("extension/ 与 src/ 里不存在永久删除/发信写法", () => {
   assert.ok(SCANNED.length > 10, `扫描面太小，护栏可能空转（只有 ${SCANNED.length} 个文件）`);
-  const violations = SCANNED.flatMap((file) =>
-    scanSource(fs.readFileSync(file, "utf8")).map((hit) => `${path.relative(ROOT, file)} → ${hit}`),
-  );
+  const violations = SCANNED.flatMap((file) => {
+    const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+    return scanSource(fs.readFileSync(file, "utf8"), rel).map((hit) => `${rel} → ${hit}`);
+  });
   assert.deepEqual(violations, [], `出现了禁用的永久删除/发信写法:\n${violations.join("\n")}`);
 });
 

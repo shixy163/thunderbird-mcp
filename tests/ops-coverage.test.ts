@@ -202,6 +202,8 @@ test("messages 适配器：已实现的 op 不是占位，占位只剩 listAttac
     "messages.move",
     "messages.delete",
     "messages.saveMessage",
+    // 发信与工具开关（Task 4）
+    "messages.sendMessage",
   ];
   const regressed = implementedOps.filter((op) => placeholderOps.includes(op));
   assert.deepEqual(regressed, [], `已实现的 op 退回占位了: ${regressed.join(", ")}`);
@@ -220,12 +222,14 @@ test("解析器能看懂两种注册写法（自证，不算业务断言）", ()
 // ---- manifest 硬约束（真机加载前先静态兜住） ----
 const EXPECTED_PERMISSIONS = [
   "nativeMessaging",
+  "storage",
   "messagesRead",
   "messagesUpdate",
   "messagesMove",
   "messagesDelete",
   "messagesTags",
   "messages.save",
+  "messages.send",
   "accountsRead",
   "addressBooks",
 ] as const;
@@ -234,10 +238,12 @@ const manifestPath = path.join(EXT_DIR, "manifest.json");
 const manifestRaw = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : "";
 const manifest = manifestRaw ? JSON.parse(manifestRaw) : ({} as any);
 
-test("manifest 的权限恰好是那 9 个（且不含发信权限）", () => {
+test("manifest 的权限恰好是那 11 个（发信权限仅 messages.send，不含撰写发送权限）", () => {
   assert.deepEqual([...manifest.permissions].sort(), [...EXPECTED_PERMISSIONS].sort());
-  const forbidden = manifest.permissions.filter((p: string) => /send|compose/i.test(p));
-  assert.deepEqual(forbidden, [], `出现了发信/撰写权限: ${forbidden.join(", ")}`);
+  const forbidden = manifest.permissions.filter((p: string) => /compose/i.test(p));
+  assert.deepEqual(forbidden, [], `出现了撰写发信权限: ${forbidden.join(", ")}`);
+  const sendPerms = manifest.permissions.filter((p: string) => /send/i.test(p));
+  assert.deepEqual(sendPerms, ["messages.send"]);
 });
 
 test("manifest 是 MV2 + persistent background + 固定 gecko id", () => {
@@ -283,7 +289,7 @@ test("错误码收集器认得真实写法（自证，不算业务断言）", ()
   assert.deepEqual([...collectErrorCodes('// TBM.error("WAT_BAD", "x")\nnormalizeError("WAT_BAD2");')], []);
 });
 
-test("扩展只使用宿主认识的 9 个错误码（未知异常归一化为 INTERNAL）", () => {
+test("扩展只使用宿主认识的 10 个错误码（未知异常归一化为 INTERNAL）", () => {
   const used = new Set<string>(sources.flatMap((s) => [...collectErrorCodes(s.text)]));
   // 关键：先断言确实抓到了东西，否则下面的 ⊆ 断言会因为空集而恒真（假绿）。
   assert.ok(used.size > 0, "没从 extension/**/*.js 抓到任何错误码：收集器或扩展写法已变，护栏空转");

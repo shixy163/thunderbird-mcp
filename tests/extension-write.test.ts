@@ -67,13 +67,13 @@ function detail(ok = true, subject = "s") {
 
 // ---------- 没有发信能力 ----------
 
-test("扩展注册表里不存在任何发信 op", () => {
+test("扩展注册表里的发信 op 只有 messages.sendMessage 一个", () => {
   const { TBM } = loadExtension();
   const ops = Object.keys(TBM.handlers);
   assert.ok(ops.length > 0);
   assert.deepEqual(
     ops.filter((op) => /send/i.test(op)),
-    [],
+    ["messages.sendMessage"],
   );
 });
 

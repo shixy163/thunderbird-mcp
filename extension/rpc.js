@@ -29,11 +29,12 @@ TBM.handlers = {
   "folders.resolve": (args) => TBM.folders.resolve(args),
   "contacts.quickSearch": (args) => TBM.contacts.search(args),
   "contacts.get": (args) => TBM.contacts.get(args),
+  "settings.get": () => TBM.storage.read().then((tools) => ({ tools })),
 };
 
 /**
  * 错误归一化：code 必须落在宿主白名单里，否则 INTERNAL。
- * adapter 只负责把 TB 的错误翻译成 9 个码之一；翻译不出来就不要猜，走 INTERNAL。
+ * adapter 只负责把 TB 的错误翻译成 10 个码之一；翻译不出来就不要猜，走 INTERNAL。
  */
 TBM.normalizeError = function normalizeError(e) {
   const raw = e && typeof e.code === "string" ? e.code : "";
