@@ -612,6 +612,7 @@ test("registerAllTools 是唯一的注册入口（server.ts 不再内联工具�
       "mark_read",
       "set_tags",
       "delete_message",
+      "send_message",
     ],
   );
 });
